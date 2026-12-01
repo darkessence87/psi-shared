@@ -62,6 +62,11 @@ public:
         }
     }
 
+    bool isClientRegistered(uint16_t clientId) const
+    {
+        return clientId < MAX_CLIENTS_SIZE && m_registeredClients.test(clientId);
+    }
+
     bool push(uint16_t event_id, const uint8_t *data, uint16_t sz) noexcept
     {
         if (!m_isAvailable) {

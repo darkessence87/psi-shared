@@ -62,15 +62,19 @@ public:
 #ifdef __linux__
         int objectId = shm_open(mapFileName().c_str(), O_EXCL | O_RDWR, 0);
         if (objectId != -1) {
+            close(objectId);
             return true;
         }
 #endif
 
 #ifdef _WIN32
+        // OpenFileMapping only opens an existing mapping, so success alone means "shared".
+        // (GetLastError() is not set on success: checking it read whatever an earlier call left.)
         const auto objectId = OpenFileMapping(FILE_MAP_ALL_ACCESS,    // read/write access
                                               FALSE,                  // do not inherit the name
                                               mapFileName().c_str()); // name of mapping object
-        if (objectId != nullptr && GetLastError() == ERROR_ALREADY_EXISTS) {
+        if (objectId != nullptr) {
+            CloseHandle(objectId);
             return true;
         }
 #endif

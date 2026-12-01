@@ -1,6 +1,32 @@
 #include "psi/shared/ipc/client/IClientIPC.hpp"
+#include "psi/shared/os_signal.h"
 
 namespace psi::ipc::client {
+
+namespace {
+// A reader thread that found nothing in shared memory sleeps on its Signal: the server sets it
+// right after writing a call result / an event for this client, so data is picked up at once and
+// an idle client costs no CPU. (A condition_variable::wait_for whose predicate is already true does
+// not wait at all — with a permanent event subscription the reader used to spin at 100 % of a core.)
+//
+// IDLE_WAIT is only the fallback: the longest sleep without a signal. It bounds how late a call
+// timeout is detected and covers a server that does not signal.
+constexpr auto IDLE_WAIT = std::chrono::milliseconds(100);
+
+// Used instead when the Signal could not be created: bounded polling, as before signals existed.
+constexpr auto IDLE_POLL_PAUSE = std::chrono::microseconds(500);
+
+void idleWait(Signal *signal, std::mutex &mtx, std::condition_variable &cv, const std::atomic<bool> &isActive)
+{
+    if (signal && signal->isValid()) {
+        signal->wait(IDLE_WAIT);
+        return;
+    }
+
+    std::unique_lock<std::mutex> pause(mtx);
+    cv.wait_for(pause, IDLE_POLL_PAUSE, [&isActive]() { return !isActive; });
+}
+} // namespace
 
 IClientIPC::~IClientIPC()
 {
@@ -29,6 +55,9 @@ bool IClientIPC::connect()
 
     m_clientId = clientId.value();
 
+    // Per-instance name: unlink it on destruction (Linux) so names do not pile up in /dev/shm.
+    m_cbSignal = makeSignal(signal_name::callback(m_serviceName, m_clientId), true);
+
     m_isActive = true;
 
     readCbData();
@@ -45,11 +74,25 @@ void IClientIPC::disconnect()
 
     m_isActive = false;
 
+    // Taking each mutex once orders the flag before a waiter's predicate check, so the notify
+    // below cannot be missed; the signals wake readers sleeping in idleWait().
+    {
+        std::lock_guard<std::mutex> lock(m_mtxCbData);
+    }
     m_conditionCbData.notify_all();
+    if (m_cbSignal) {
+        m_cbSignal->notify();
+    }
     if (m_cbDataThread.joinable()) {
         m_cbDataThread.join();
     }
 
+    {
+        std::lock_guard<std::mutex> lock(m_mtxEvData);
+        if (m_evSignal) {
+            m_evSignal->notify();
+        }
+    }
     m_conditionEvData.notify_all();
     if (m_evDataThread.joinable()) {
         m_evDataThread.join();
@@ -132,12 +175,20 @@ void IClientIPC::readCbData()
 
             lock.unlock();
 
+            const bool idle = callbacks.empty();
             for (auto &cb : callbacks) {
                 if (m_loop) {
                     m_loop->invoke([cb_ = std::move(cb)]() { cb_(); });
                 } else {
                     cb();
                 }
+            }
+
+            // Calls are pending but no result has arrived yet: sleep until the server signals a
+            // result (or disconnect()), instead of polling. A result written between the pass
+            // above and this wait leaves the signal set, so it is not missed.
+            if (idle && m_isActive) {
+                idleWait(m_cbSignal.get(), m_mtxCbData, m_conditionCbData, m_isActive);
             }
         }
     });
@@ -147,17 +198,23 @@ void IClientIPC::readEvData()
 {
     m_evDataThread = std::thread([this]() {
         while (m_isActive) {
+            Signal *evSignal = nullptr;
             {
+                // No listener yet: sleep until one subscribes (subscribeToEventUpdates notifies)
+                // or disconnect(). With listeners this predicate is true and the call returns at
+                // once (the signal wait below does the waiting).
                 std::unique_lock<std::mutex> lock(m_mtxEvData);
-                m_conditionEvData.wait_for(lock, std::chrono::microseconds(50), [this]() {
+                m_conditionEvData.wait_for(lock, std::chrono::milliseconds(100), [this]() {
                     return (!m_evDataListeners.empty() && m_evClientId.has_value()) || !m_isActive;
                 });
+                evSignal = m_evSignal.get(); // never replaced once created
             }
 
             if (!m_isActive || !m_evClientId.has_value()) {
                 continue;
             }
 
+            bool popped = false;
             std::vector<std::function<void()>> tasks;
             for (;;) {
                 m_evMemory->lock();
@@ -167,6 +224,7 @@ void IClientIPC::readEvData()
                 if (!event_view) {
                     break;
                 }
+                popped = true;
 
                 std::array<uint8_t, MAX_EVENT_SZ> local {};
 #pragma clang diagnostic push
@@ -202,6 +260,13 @@ void IClientIPC::readEvData()
                 } else {
                     t();
                 }
+            }
+
+            // The ring was empty: sleep until the server signals a new event (or disconnect()).
+            // Without this wait the thread spins (the wait_for above returns at once while there
+            // are listeners).
+            if (!popped && m_isActive) {
+                idleWait(evSignal, m_mtxEvData, m_conditionEvData, m_isActive);
             }
         }
     });

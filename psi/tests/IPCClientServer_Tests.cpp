@@ -9,7 +9,38 @@
 
 #include "IPCClientServer_Tests.h"
 
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
+#include <time.h>
+#endif
+
 using namespace psi::test;
+
+namespace {
+// CPU time (user + kernel) this process has used so far, in ms.
+double processCpuMs()
+{
+#ifdef _WIN32
+    FILETIME created, exited, kernel, user;
+    GetProcessTimes(GetCurrentProcess(), &created, &exited, &kernel, &user);
+    const auto ticks = [](const FILETIME &ft) {
+        return (static_cast<unsigned long long>(ft.dwHighDateTime) << 32) | ft.dwLowDateTime;
+    };
+    return static_cast<double>(ticks(kernel) + ticks(user)) / 10000.0; // 100 ns units
+#else
+    timespec ts {};
+    clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &ts);
+    return static_cast<double>(ts.tv_sec) * 1000.0 + static_cast<double>(ts.tv_nsec) / 1e6;
+#endif
+}
+} // namespace
 
 TEST(IPCClientServer_Tests, no_callbacks)
 {
@@ -189,4 +220,40 @@ TEST(IPCClientServer_Tests, server_unavailable_detected_after_destruction)
 
     ASSERT_TRUE(detected);
     ASSERT_FALSE(client.isServerAvailableAttribute().value());
+}
+
+// A client with a permanent event subscription and nothing to read must not spin: its event
+// reader used to busy-poll shared memory (wait_for with an already-true predicate never waits),
+// one full core per client process (ChannelOS node gateway, 2026-12-01).
+TEST(IPCClientServer_Tests, idle_subscribed_client_does_not_spin)
+{
+    auto on_event_fn = MockedFn<ITest::VoidEv::OnEventUpdateFn>::create();
+
+    run_test_ClientServer([on_event_fn](TestClient &client, TestServer &) {
+        auto sub = client.voidEvent().subscribe(on_event_fn->fn());
+        std::this_thread::sleep_for(std::chrono::milliseconds(50)); // settle
+
+        constexpr double WALL_MS = 300.0;
+        const double cpu0 = processCpuMs();
+        std::this_thread::sleep_for(std::chrono::milliseconds(static_cast<int>(WALL_MS)));
+        const double used = processCpuMs() - cpu0;
+
+        // a spinning reader alone burns >= WALL_MS; client + server polling with pauses stay far below
+        std::cout << "process used " << used << " ms CPU in " << WALL_MS << " ms idle" << std::endl;
+        EXPECT_TRUE(used < WALL_MS / 2);
+    });
+}
+
+// An event that arrives while the reader is in its idle pause is still delivered.
+TEST(IPCClientServer_Tests, event_after_idle_pause_is_delivered)
+{
+    auto on_event_fn = MockedFn<ITest::VoidEv::OnEventUpdateFn>::create();
+
+    run_test_ClientServer([on_event_fn](TestClient &client, TestServer &server) {
+        auto sub = client.voidEvent().subscribe(on_event_fn->fn());
+        std::this_thread::sleep_for(std::chrono::milliseconds(50)); // the reader is pausing by now
+        EXPECT_CALL(on_event_fn, 1);
+        server.notify_VoidEvent();
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    });
 }

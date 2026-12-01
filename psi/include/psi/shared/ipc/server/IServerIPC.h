@@ -33,10 +33,11 @@ public:
     virtual T &server() = 0;
     virtual FnServiceMap<T> generateFnMap() = 0;
 
-    void run(std::chrono::microseconds sleepTime = std::chrono::microseconds(1))
+    /// @copydoc IServerIPCBase::run
+    void run(std::chrono::microseconds pollInterval = std::chrono::milliseconds(100))
     {
         m_fnServiceMap = server().generateFnMap();
-        static_cast<IServerIPCBase*>(this)->run(sleepTime);
+        static_cast<IServerIPCBase*>(this)->run(pollInterval);
     }
 
 private:
@@ -67,17 +68,20 @@ private:
                 // make fn data buffer
                 auto callData = std::shared_ptr<uint8_t[]>(new uint8_t[callSz]);
                 std::memcpy(callData.get(), queue + i, callSz);
+                const uint16_t clientId = ipcCall.m_client_id;
                 if (m_loop) {
-                    m_loop->invoke(m_guard.invoke([this, fn, callData, cbIndex = ipcCall.m_cb_index]() {
+                    m_loop->invoke(m_guard.invoke([this, fn, callData, clientId, cbIndex = ipcCall.m_cb_index]() {
                         // std::cout << callData.asHexString() << std::endl;
-                        fn(server(), callData.get(), m_guard.invoke([this, cbIndex](auto... args) {
-                            this->onCallback(cbIndex, args...);
+                        fn(server(), callData.get(), m_guard.invoke([this, clientId, cbIndex](auto... args) {
+                            this->onCallback(clientId, cbIndex, args...);
                         }));
                     }));
                 } else {
-                    fn(server(), callData.get(), m_guard.invoke([this, cbIndex = ipcCall.m_cb_index](auto... args) {
-                        this->onCallback(cbIndex, args...);
-                    }));
+                    fn(server(),
+                       callData.get(),
+                       m_guard.invoke([this, clientId, cbIndex = ipcCall.m_cb_index](auto... args) {
+                           this->onCallback(clientId, cbIndex, args...);
+                       }));
                 }
             } else {
                 std::cerr << "Unsupported method: " << tools::to_hex_string(ipcCall.m_method_id) << std::endl;

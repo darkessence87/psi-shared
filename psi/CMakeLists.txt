@@ -1,5 +1,6 @@
 set(SOURCES
     src/psi/shared/os_mutex.cpp
+    src/psi/shared/os_signal.cpp
     src/psi/shared/ipc/client/ClientIPC.cpp
     src/psi/shared/ipc/server/ServerIPCBase.cpp
     src/psi/shared/ipc/IPCTemplates.cpp

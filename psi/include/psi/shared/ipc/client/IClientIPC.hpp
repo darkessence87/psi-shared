@@ -10,12 +10,14 @@
 #include "psi/shared/i_sm_managers.h"
 #include "psi/shared/ipc/IPCCall.h"
 #include "psi/shared/ipc/IPCCallback.h"
+#include "psi/shared/ipc/SignalNames.h"
 #include "psi/shared/ipc/TemplateHelpers.h"
 #include "psi/shared/ipc/protocol/Deserializer.h"
 #include "psi/shared/ipc/protocol/Serializer.h"
 #include "psi/shared/ipc/space/CallSpace.h"
 #include "psi/shared/ipc/space/CallbackSpace.h"
 #include "psi/shared/ipc/space/EventSpace.h"
+#include "psi/shared/ipc/SignalPtr.h"
 #include "psi/thread/ILoop.h"
 
 #include "psi/shared/ipc_config.h"
@@ -35,14 +37,19 @@ public:
     IClientIPC(const std::string &name, std::shared_ptr<psi::thread::ILoop> loop)
         : m_loop(loop)
         , m_guard(this)
+        , m_serviceName(name)
         , m_callMemory(connectToService<IPCConfig::User_CallSpace>(name))
         , m_cbMemory(connectToService<IPCConfig::User_CallbackSpace>(name))
         , m_evMemory(connectToService<IPCConfig::User_EventSpace>(name))
+        , m_callSignal(makeSignal(signal_name::call(name)))
     {
         if (!m_evClientId.has_value()) {
             m_evMemory->lock();
             m_evClientId = m_evMemory->read()->registerClient();
             m_evMemory->unlock();
+        }
+        if (m_evClientId.has_value()) {
+            m_evSignal = makeSignal(signal_name::event(m_serviceName, m_evClientId.value()));
         }
 
         readConnectionData();
@@ -196,6 +203,9 @@ protected:
         };
 
         std::unique_lock<std::mutex> lock(m_mtxEvData);
+        if (!m_evSignal) {
+            m_evSignal = makeSignal(signal_name::event(m_serviceName, m_evClientId.value()));
+        }
         m_evDataListeners.emplace_back(std::move(event_info));
         m_conditionEvData.notify_one();
 
@@ -237,6 +247,7 @@ private:
         m_callMemory->lock();
         m_callMemory->read()->push(serializedCall, n);
         m_callMemory->unlock();
+        notifySignal(m_callSignal.get());
     }
 
     template <typename... A>
@@ -268,6 +279,7 @@ private:
         m_callMemory->lock();
         m_callMemory->read()->push(serialized_call, serialized_sz);
         m_callMemory->unlock();
+        notifySignal(m_callSignal.get());
     }
 
     template <typename CallbackT, typename = std::enable_if_t<is_ipc_callback_v<std::decay_t<CallbackT>>>>
@@ -335,12 +347,20 @@ private:
     std::atomic<bool> m_isTrackingConnection = false;
     uint16_t m_clientId = 0;
     size_t m_callId = 0;
+    const std::string m_serviceName;
 
     static constexpr uint16_t MAX_CALL_SZ = IPCConfig::User_CallSpace::CALL_SZ;
     static constexpr uint16_t MAX_EVENT_SZ = IPCConfig::User_EventSpace::EVENT_SZ;
     SharedMemoryPtr<IPCConfig::User_CallSpace> m_callMemory;
     SharedMemoryPtr<IPCConfig::User_CallbackSpace> m_cbMemory;
     SharedMemoryPtr<IPCConfig::User_EventSpace> m_evMemory;
+
+    /// @brief Set after pushing a call, wakes the server thread.
+    SignalPtr m_callSignal;
+    /// @brief Set by the server when a call result for this client is ready (created in connect()).
+    SignalPtr m_cbSignal;
+    /// @brief Set by the server when an event is pushed to this client's ring; guarded by m_mtxEvData.
+    SignalPtr m_evSignal;
 
     std::thread m_cbDataThread;
     std::thread m_evDataThread;
