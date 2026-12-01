@@ -1,6 +1,5 @@
 #pragma once
 
-#include <any>
 #include <functional>
 #include <type_traits>
 
@@ -10,6 +9,13 @@
 
 namespace psi::ipc {
 
+/**
+ * @brief Type-erased call of a server member function from serialized IPC arguments.
+ *
+ * Built once per method (see FnServiceMap) and called for every incoming call, possibly from
+ * several loop threads at once: the stored function keeps no per-call state, everything a call
+ * needs (deserialized arguments, its result callback) lives on that call's stack.
+ */
 template <typename T>
 struct MemberFnWrapper {
     using OnCallbackResult = std::function<void(const uint8_t *, uint16_t)>;
@@ -23,62 +29,35 @@ struct MemberFnWrapper {
 
         // case 1: no args, no callback = empty call
         if constexpr (N == 0) {
-            m_any = Func([=](T &caller, auto...) mutable { (caller.*memberFn)(); });
+            m_fn = [memberFn](T &caller, const uint8_t *, OnCallbackResult) { (caller.*memberFn)(); };
         } else {
             using Last = std::tuple_element_t<N - 1, ArgsTuple>;
             constexpr bool has_cb = is_ipc_callback_v<Last>;
 
             if constexpr (!has_cb) {
                 // case 2: args, no callback
-                m_any = Func([=](T &caller, const uint8_t *args, auto...) mutable {
+                m_fn = [memberFn](T &caller, const uint8_t *args, OnCallbackResult) {
                     ArgsTuple params;
-                    uint16_t offset = 0;
-
-                    fnPerTuple(
-                        [&](auto &arg) -> int {
-                            deserializer::deserializeTuple(arg, args, offset);
-                            return 1;
+                    deserializeArgs(params, args);
+                    std::apply([&](auto &...unpacked) { (caller.*memberFn)(std::move(unpacked)...); }, params);
+                };
+            } else if constexpr (N == 1) {
+                // case 3: no args, callback
+                m_fn = [memberFn](T &caller, const uint8_t *, OnCallbackResult cb) {
+                    (caller.*memberFn)(makeCallback<std::decay_t<Last>>(std::move(cb)));
+                };
+            } else {
+                // case 4: args, callback
+                m_fn = [memberFn](T &caller, const uint8_t *args, OnCallbackResult cb) {
+                    using ArgTupleNoCb = decltype(tuple_pop_back(std::declval<ArgsTuple>()));
+                    ArgTupleNoCb params;
+                    deserializeArgs(params, args);
+                    std::apply(
+                        [&](auto &...unpacked) {
+                            (caller.*memberFn)(std::move(unpacked)..., makeCallback<std::decay_t<Last>>(std::move(cb)));
                         },
                         params);
-
-                    std::apply([&](auto &&...unpacked) { (caller.*memberFn)(unpacked...); }, params);
-                });
-            } else {
-                // case 3: no args, callback
-                if constexpr (N == 1) {
-                    m_any = Func([=](T &caller, auto, auto cb) mutable {
-                        using CallbackT = std::decay_t<Last>;
-                        CallbackT fn {[cb](uint16_t error_code, const std::string &error_msg, auto... args_) {
-                            constexpr size_t DATA_SIZE = psi::ipc::IPCConfig::User_CallbackSpace::DATA_SIZE;
-                            uint8_t data[DATA_SIZE] = {};
-                            const auto n = CallbackT::serialize(data, error_code, error_msg, args_...);
-                            cb(data, n);
-                        }};
-                        (caller.*memberFn)(fn);
-                    });
-                } else {
-                    // case 4: args, callback
-                    m_any = Func([=](T &caller, const uint8_t *args, auto cb) mutable {
-                        using ArgTupleNoCb = decltype(tuple_pop_back(std::declval<ArgsTuple>()));
-                        ArgTupleNoCb params;
-                        uint16_t offset = 0;
-
-                        fnPerTuple(
-                            [&](auto &arg) -> int {
-                                deserializer::deserializeTuple(arg, args, offset);
-                                return 1;
-                            },
-                            params);
-                        using CallbackT = std::decay_t<Last>;
-                        CallbackT fn {[cb](uint16_t error_code, const std::string &error_msg, auto... args_) {
-                            constexpr size_t DATA_SIZE = psi::ipc::IPCConfig::User_CallbackSpace::DATA_SIZE;
-                            uint8_t data[DATA_SIZE] = {};
-                            const auto n = CallbackT::serialize(data, error_code, error_msg, args_...);
-                            cb(data, n);
-                        }};
-                        std::apply([&](auto &&...unpacked) { (caller.*memberFn)(unpacked..., fn); }, params);
-                    });
-                }
+                };
             }
         }
     }
@@ -102,53 +81,60 @@ struct MemberFnWrapper {
                                                          std::tuple<>> {}...);
             },
             std::tuple<A...>());
+        using CallArgs = decltype(callArgs);
+        using CallbackT = IPCCallback<R>;
 
         // case 1: no args = empty call
-        if constexpr (std::tuple_size_v<decltype(callArgs)> == 0 && std::tuple_size_v<decltype(cbType)> == 0) {
-            m_any = Func([=](T &caller, auto, auto cb) mutable {
-                R r = std::apply(memberFn, std::tuple<T &>(caller));
-
-                using CallbackT = IPCCallback<R>;
-                CallbackT fn {[cb](uint16_t error_code, const std::string &error_msg, auto... args_) {
-                    constexpr size_t DATA_SIZE = psi::ipc::IPCConfig::User_CallbackSpace::DATA_SIZE;
-                    uint8_t data[DATA_SIZE] = {};
-                    const auto n = CallbackT::serialize(data, error_code, error_msg, args_...);
-                    cb(data, n);
-                }};
-                fn.success(r);
-            });
+        if constexpr (std::tuple_size_v<CallArgs> == 0 && std::tuple_size_v<decltype(cbType)> == 0) {
+            m_fn = [memberFn](T &caller, const uint8_t *, OnCallbackResult cb) {
+                R r = (caller.*memberFn)();
+                makeCallback<CallbackT>(std::move(cb)).success(std::move(r));
+            };
         }
         // case 2: args
         else if constexpr (std::tuple_size_v<decltype(cbType)> == 0) {
-            m_any = Func([=](T &caller, const uint8_t *args, auto cb) mutable {
-                uint16_t offset = 0;
-                fnPerTuple(
-                    [&](auto &result) -> int {
-                        deserializer::deserializeTuple(result, args, offset);
-                        return 1;
-                    },
-                    callArgs);
-                auto params = std::tuple_cat(std::tuple<T &>(caller), callArgs);
-                R r = std::apply(memberFn, params);
-
-                using CallbackT = IPCCallback<R>;
-                CallbackT fn {[cb](uint16_t error_code, const std::string &error_msg, auto... args_) {
-                    constexpr size_t DATA_SIZE = psi::ipc::IPCConfig::User_CallbackSpace::DATA_SIZE;
-                    uint8_t data[DATA_SIZE] = {};
-                    const auto n = CallbackT::serialize(data, error_code, error_msg, args_...);
-                    cb(data, n);
-                }};
-                fn.success(r);
-            });
+            m_fn = [memberFn](T &caller, const uint8_t *args, OnCallbackResult cb) {
+                // Per call: this used to be a capture of the stored lambda, shared by every call.
+                CallArgs params;
+                deserializeArgs(params, args);
+                R r = std::apply([&](auto &...unpacked) { return (caller.*memberFn)(std::move(unpacked)...); },
+                                 params);
+                makeCallback<CallbackT>(std::move(cb)).success(std::move(r));
+            };
         }
     }
 
     void operator()(T &caller, const uint8_t *args, OnCallbackResult cb) const
     {
-        std::invoke(std::any_cast<Func>(m_any), caller, args, cb);
+        m_fn(caller, args, std::move(cb));
     }
 
-    std::any m_any;
+    Func m_fn;
+
+private:
+    template <typename Tuple>
+    static void deserializeArgs(Tuple &params, const uint8_t *args)
+    {
+        uint16_t offset = 0;
+        fnPerTuple(
+            [&](auto &arg) -> int {
+                deserializer::deserializeTuple(arg, args, offset);
+                return 1;
+            },
+            params);
+    }
+
+    /// @brief The IPCCallback handed to the member function: serializes its result and passes it on.
+    template <typename CallbackT>
+    static CallbackT makeCallback(OnCallbackResult cb)
+    {
+        return CallbackT {[onResult = std::move(cb)](uint16_t error_code, const std::string &error_msg, auto... args_) {
+            constexpr size_t DATA_SIZE = psi::ipc::IPCConfig::User_CallbackSpace::DATA_SIZE;
+            uint8_t data[DATA_SIZE]; // only the first n bytes are written and sent
+            const auto n = CallbackT::serialize(data, error_code, error_msg, args_...);
+            onResult(data, n);
+        }};
+    }
 };
 
 } // namespace psi::ipc

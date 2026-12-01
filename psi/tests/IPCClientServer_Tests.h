@@ -163,8 +163,8 @@ private:
 class TestServer : public ITest, public psi::ipc::server::IServerIPC<TestServer>
 {
 public:
-    TestServer()
-        : psi::ipc::server::IServerIPC<TestServer>("TestService", nullptr)
+    TestServer(std::shared_ptr<psi::thread::ILoop> loop = nullptr)
+        : psi::ipc::server::IServerIPC<TestServer>("TestService", loop)
         , m_void_event(*this)
         , m_complex_event(*this)
         , m_vector_event(*this)
@@ -239,10 +239,10 @@ public:
         cb.success({"a", "bb", "ccc", "dddd"});
     }
 
-    std::string string_callArgs(long double, bool, std::string, uint16_t) override
+    std::string string_callArgs(long double, bool, std::string arg2, uint16_t arg3) override
     {
-        std::cout << "[server] string_callArgs" << std::endl;
-        return std::string("abc");
+        // Built from the arguments, so a test can tell whether each call got its own arguments.
+        return arg2 + ":" + std::to_string(arg3);
     }
 
     std::vector<std::string> vector_callArgs() override

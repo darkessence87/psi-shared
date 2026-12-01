@@ -9,6 +9,8 @@
 
 #include "IPCClientServer_Tests.h"
 
+#include "psi/thread/ThreadPool.h"
+
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -323,4 +325,48 @@ TEST(IPCClientServer_Tests, unsubscribing_one_listener_keeps_the_others)
         server.notify_VoidEvent();
         EXPECT_TRUE(waitFor([&]() { return received3.load() == 1 && received2.load() == 3; }));
     });
+}
+
+// A server running its handlers on a thread pool executes calls concurrently. Each call must get
+// its own arguments and its own result (the per-method wrapper is shared by all of them).
+TEST(IPCClientServer_Tests, concurrent_calls_on_server_loop_keep_their_own_arguments)
+{
+    auto pool = std::make_shared<psi::thread::ThreadPool>(uint8_t(4));
+    pool->run();
+
+    TestServer server(pool);
+    server.run();
+
+    constexpr int CLIENTS = 4;
+    constexpr int CALLS = 200;
+    std::atomic<int> mismatches {0};
+    std::atomic<int> voidCallbacks {0};
+    std::vector<std::thread> threads;
+    for (int c = 0; c < CLIENTS; ++c) {
+        threads.emplace_back([c, &mismatches, &voidCallbacks]() {
+            TestClient client;
+            client.connect();
+            const std::string tag = "client" + std::to_string(c) + "_with_a_heap_allocated_tag";
+            for (int i = 0; i < CALLS; ++i) {
+                // returning method with arguments
+                const auto result = client.string_callArgs(1.5L, true, tag, static_cast<uint16_t>(i));
+                if (result != tag + ":" + std::to_string(i)) {
+                    ++mismatches;
+                }
+                // void method with arguments and a callback
+                client.call_Args_VoidCb(uint8_t(c), tag, {1, 2, 3}, ITest::VoidCb([&voidCallbacks](uint16_t, std::string) {
+                    ++voidCallbacks;
+                }));
+            }
+            waitFor([&voidCallbacks]() { return voidCallbacks.load() >= CLIENTS * CALLS; }, 10000);
+        });
+    }
+    for (auto &t : threads) {
+        t.join();
+    }
+
+    EXPECT_EQ(mismatches.load(), 0);
+    EXPECT_EQ(voidCallbacks.load(), CLIENTS * CALLS);
+
+    pool->interrupt();
 }

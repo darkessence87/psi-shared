@@ -64,24 +64,26 @@ private:
                 break;
             }
             if (auto fnItr = m_fnServiceMap.find(ipcCall.m_method_id); fnItr != m_fnServiceMap.end()) {
-                auto fn = fnItr->second;
-                // make fn data buffer
-                auto callData = std::shared_ptr<uint8_t[]>(new uint8_t[callSz]);
-                std::memcpy(callData.get(), queue + i, callSz);
+                // The map is fixed once run() starts: refer to the wrapper instead of copying it
+                // (with the std::function inside) for every call.
+                const MemberFnWrapper<T> *fn = &fnItr->second;
                 const uint16_t clientId = ipcCall.m_client_id;
+                const uint16_t cbIndex = ipcCall.m_cb_index;
                 if (m_loop) {
-                    m_loop->invoke(m_guard.invoke([this, fn, callData, clientId, cbIndex = ipcCall.m_cb_index]() {
-                        // std::cout << callData.asHexString() << std::endl;
-                        fn(server(), callData.get(), m_guard.invoke([this, clientId, cbIndex](auto... args) {
+                    // Runs later on the loop: copy the arguments (one allocation for data + count).
+                    auto callData = std::make_shared<uint8_t[]>(callSz);
+                    std::memcpy(callData.get(), queue + i, callSz);
+                    m_loop->invoke(m_guard.invoke([this, fn, data = std::move(callData), clientId, cbIndex]() {
+                        (*fn)(server(), data.get(), m_guard.invoke([this, clientId, cbIndex](auto... args) {
                             this->onCallback(clientId, cbIndex, args...);
                         }));
                     }));
                 } else {
-                    fn(server(),
-                       callData.get(),
-                       m_guard.invoke([this, clientId, cbIndex = ipcCall.m_cb_index](auto... args) {
-                           this->onCallback(clientId, cbIndex, args...);
-                       }));
+                    // Synchronous: the arguments are deserialized before this returns, so they are
+                    // read in place from the queue.
+                    (*fn)(server(), queue + i, m_guard.invoke([this, clientId, cbIndex](auto... args) {
+                        this->onCallback(clientId, cbIndex, args...);
+                    }));
                 }
             } else {
                 std::cerr << "Unsupported method: " << tools::to_hex_string(ipcCall.m_method_id) << std::endl;
