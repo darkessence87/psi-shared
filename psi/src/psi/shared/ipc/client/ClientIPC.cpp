@@ -16,6 +16,9 @@ constexpr auto IDLE_WAIT = std::chrono::milliseconds(100);
 // Used instead when the Signal could not be created: bounded polling, as before signals existed.
 constexpr auto IDLE_POLL_PAUSE = std::chrono::microseconds(500);
 
+// Events taken from the shared ring per cross-process lock.
+constexpr size_t EVENT_BATCH = 64;
+
 void idleWait(Signal *signal, std::mutex &mtx, std::condition_variable &cv, const std::atomic<bool> &isActive)
 {
     if (signal && signal->isValid()) {
@@ -142,35 +145,46 @@ void IClientIPC::readCbData()
                 continue;
             }
 
+            // One pass over all pending calls under a single cross-process lock (taken lazily, only
+            // if some call still waits for its result) instead of one lock per pending call: with
+            // N calls in flight that was N kernel-mutex round trips per pass, and a pass follows
+            // every arriving result.
+            const auto now = std::chrono::high_resolution_clock::now();
             std::vector<std::function<void()>> callbacks;
+            IPCConfig::User_CallbackSpace *cbSpace = nullptr;
             for (auto itr = m_cbDataSubs.begin(); itr != m_cbDataSubs.end();) {
                 auto *sub = itr->get();
-                if (sub->timeout < std::chrono::high_resolution_clock().now() || !m_isActive) {
-                    callbacks.emplace_back([fn = sub->fn]() { fn(nullptr); });
+                if (sub->timeout < now || !m_isActive) {
+                    callbacks.emplace_back([fn = std::move(sub->fn)]() { fn(nullptr); });
                     itr = m_cbDataSubs.erase(itr);
-                } else {
-                    std::shared_ptr<uint8_t[]> cb_data;
+                    continue;
+                }
 
+                if (!cbSpace) {
                     m_cbMemory->lock();
-                    auto obj = m_cbMemory->read();
-                    if (obj->isCallbackAvailable(sub->cbIndex)) {
-                        if (auto cb_view = obj->popCallback(sub->cbIndex); cb_view.has_value()) {
-                            cb_data.reset(new uint8_t[cb_view->sz]);
+                    cbSpace = m_cbMemory->read();
+                }
+
+                std::shared_ptr<uint8_t[]> cb_data;
+                if (cbSpace->isCallbackAvailable(sub->cbIndex)) {
+                    if (auto cb_view = cbSpace->popCallback(sub->cbIndex); cb_view.has_value()) {
+                        cb_data.reset(new uint8_t[cb_view->sz]);
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wunsafe-buffer-usage-in-libc-call"
-                            std::memcpy(cb_data.get(), cb_view->data, cb_view->sz);
+                        std::memcpy(cb_data.get(), cb_view->data, cb_view->sz);
 #pragma clang diagnostic pop
-                        }
-                    }
-                    m_cbMemory->unlock();
-
-                    if (cb_data) {
-                        callbacks.emplace_back([fn = sub->fn, cb_data]() { fn(cb_data.get()); });
-                        itr = m_cbDataSubs.erase(itr);
-                    } else {
-                        ++itr;
                     }
                 }
+
+                if (cb_data) {
+                    callbacks.emplace_back([fn = std::move(sub->fn), cb_data]() { fn(cb_data.get()); });
+                    itr = m_cbDataSubs.erase(itr);
+                } else {
+                    ++itr;
+                }
+            }
+            if (cbSpace) {
+                m_cbMemory->unlock();
             }
 
             lock.unlock();
@@ -197,6 +211,14 @@ void IClientIPC::readCbData()
 void IClientIPC::readEvData()
 {
     m_evDataThread = std::thread([this]() {
+        struct PendingEvent {
+            uint16_t event_id = 0;
+            uint16_t sz = 0;
+            std::array<uint8_t, MAX_EVENT_SZ> data;
+        };
+        std::vector<PendingEvent> batch;
+        batch.reserve(EVENT_BATCH);
+
         while (m_isActive) {
             Signal *evSignal = nullptr;
             {
@@ -217,41 +239,55 @@ void IClientIPC::readEvData()
             bool popped = false;
             std::vector<std::function<void()>> tasks;
             for (;;) {
+                // Drain the ring in batches: one cross-process lock per batch instead of one per
+                // event. The batch is bounded so the server's notifyEvent() is never held up long.
+                batch.clear();
                 m_evMemory->lock();
-                auto event_view = m_evMemory->read()->pop(m_evClientId.value());
+                auto *evSpace = m_evMemory->read();
+                while (batch.size() < EVENT_BATCH) {
+                    auto event_view = evSpace->pop(m_evClientId.value());
+                    if (!event_view) {
+                        break;
+                    }
+                    auto &ev = batch.emplace_back();
+                    ev.event_id = event_view->event_id;
+                    ev.sz = event_view->sz;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wunsafe-buffer-usage-in-libc-call"
+                    std::memcpy(ev.data.data(), event_view->data, event_view->sz);
+#pragma clang diagnostic pop
+                }
                 m_evMemory->unlock();
 
-                if (!event_view) {
+                if (batch.empty()) {
                     break;
                 }
                 popped = true;
 
-                std::array<uint8_t, MAX_EVENT_SZ> local {};
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wunsafe-buffer-usage-in-libc-call"
-                std::memcpy(local.data(), event_view->data, event_view->sz);
-#pragma clang diagnostic pop
-
-                const uint16_t event_id = event_view->event_id;
-                const uint16_t sz = event_view->sz;
-
-                std::vector<EventInfo *> targets;
-                {
-                    std::lock_guard<std::mutex> lock(m_mtxEvData);
-                    for (auto &lsn : m_evDataListeners)
-                        if (lsn->event_id == event_id)
+                // Match listeners for the whole batch under one lock.
+                std::lock_guard<std::mutex> lock(m_mtxEvData);
+                for (auto &ev : batch) {
+                    std::vector<EventInfo *> targets;
+                    for (auto &lsn : m_evDataListeners) {
+                        if (lsn->event_id == ev.event_id) {
                             targets.push_back(lsn.get());
-                }
-
-                if (targets.empty()) {
-                    continue;
-                }
-
-                tasks.emplace_back([targets, local, sz]() mutable {
-                    for (auto *lsn : targets) {
-                        lsn->event_fn(local.data(), sz);
+                        }
                     }
-                });
+
+                    if (targets.empty()) {
+                        continue;
+                    }
+
+                    tasks.emplace_back([targets = std::move(targets), local = ev.data, sz = ev.sz]() mutable {
+                        for (auto *lsn : targets) {
+                            lsn->event_fn(local.data(), sz);
+                        }
+                    });
+                }
+
+                if (batch.size() < EVENT_BATCH) {
+                    break; // the ring was emptied
+                }
             }
 
             for (auto &t : tasks) {
