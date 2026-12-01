@@ -257,3 +257,70 @@ TEST(IPCClientServer_Tests, event_after_idle_pause_is_delivered)
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
     });
 }
+
+namespace {
+template <typename Pred>
+bool waitFor(Pred pred, int timeoutMs = 2000)
+{
+    const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+    while (!pred()) {
+        if (std::chrono::steady_clock::now() > end) {
+            return false;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return true;
+}
+} // namespace
+
+// EventSpace has a fixed number of client slots (16 by default). A destroyed client must give its
+// slot back, otherwise clients after the 16th never receive events (and on Linux the leak even
+// survives the process, as the shared memory is never removed).
+TEST(IPCClientServer_Tests, more_clients_than_event_slots_over_time_all_receive_events)
+{
+    TestServer server;
+    server.run();
+
+    constexpr int CLIENTS = 3 * psi::ipc::IPCConfig::User_EventSpace::CLIENTS_SIZE;
+
+    // Clients that never subscribe still take an event slot in their constructor.
+    for (int i = 0; i < CLIENTS; ++i) {
+        TestClient client;
+        client.connect();
+    }
+
+    TestClient client;
+    client.connect();
+    std::atomic<int> received {0};
+    auto sub = client.voidEvent().subscribe([&received]() { ++received; });
+    EXPECT_TRUE(sub != nullptr);
+    server.notify_VoidEvent();
+    EXPECT_TRUE(waitFor([&received]() { return received.load() == 1; }));
+}
+
+// Destroying one subscription removes only that listener: other listeners of the same client keep
+// receiving events, and the removed one is not called any more.
+TEST(IPCClientServer_Tests, unsubscribing_one_listener_keeps_the_others)
+{
+    run_test_ClientServer([](TestClient &client, TestServer &server) {
+        std::atomic<int> received1 {0};
+        std::atomic<int> received2 {0};
+        auto sub1 = client.voidEvent().subscribe([&received1]() { ++received1; });
+        auto sub2 = client.voidEvent().subscribe([&received2]() { ++received2; });
+
+        server.notify_VoidEvent();
+        EXPECT_TRUE(waitFor([&]() { return received1.load() == 1 && received2.load() == 1; }));
+
+        sub1.reset();
+        server.notify_VoidEvent();
+        EXPECT_TRUE(waitFor([&]() { return received2.load() == 2; }));
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        EXPECT_EQ(received1.load(), 1);
+
+        // a new subscription after an unsubscribe still works
+        std::atomic<int> received3 {0};
+        auto sub3 = client.voidEvent().subscribe([&received3]() { ++received3; });
+        server.notify_VoidEvent();
+        EXPECT_TRUE(waitFor([&]() { return received3.load() == 1 && received2.load() == 3; }));
+    });
+}

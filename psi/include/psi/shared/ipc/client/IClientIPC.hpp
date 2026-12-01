@@ -169,8 +169,12 @@ protected:
         return future.get();
     }
 
+    /**
+     * @brief Add a listener for @p event_id.
+     * @return Listener id for removeEventListener(), or nullopt if no event slot is free.
+     */
     template <typename... Args>
-    std::optional<uint16_t> subscribeToEventUpdates(uint16_t event_id, std::function<void(Args...)> onNotify)
+    std::optional<uint64_t> subscribeToEventUpdates(uint16_t event_id, std::function<void(Args...)> onNotify)
     {
         if (!m_evClientId.has_value()) {
             m_evMemory->lock();
@@ -181,7 +185,7 @@ protected:
                 return std::nullopt;
         }
 
-        std::unique_ptr<EventInfo> event_info = std::make_unique<EventInfo>();
+        auto event_info = std::make_shared<EventInfo>();
         event_info->event_id = event_id;
         event_info->event_fn = [onNotify](const uint8_t *data, uint16_t) {
             if constexpr (sizeof...(Args) == 0) {
@@ -206,13 +210,16 @@ protected:
         if (!m_evSignal) {
             m_evSignal = makeSignal(signal_name::event(m_serviceName, m_evClientId.value()));
         }
+        const uint64_t listenerId = ++m_lastListenerId;
+        event_info->listener_id = listenerId;
         m_evDataListeners.emplace_back(std::move(event_info));
         m_conditionEvData.notify_one();
 
-        return m_evClientId;
+        return listenerId;
     }
 
-    void unsubscribeFromEventUpdates(uint16_t clientId);
+    /// @brief Remove one listener; other listeners and the client's event slot stay.
+    void removeEventListener(uint64_t listenerId);
 
 private:
     template <typename C>
@@ -386,10 +393,15 @@ private:
 
     struct EventInfo final {
         using EventFn = std::function<void(uint8_t *, size_t)>;
+        uint64_t listener_id = 0;
         uint16_t event_id = 0;
         EventFn event_fn;
+        /// @brief Cleared on removal: a delivery already queued for this listener is skipped.
+        std::atomic<bool> active = true;
     };
-    std::list<std::unique_ptr<EventInfo>> m_evDataListeners;
+    /// @brief Shared with queued deliveries, so removing a listener never frees one in use.
+    std::list<std::shared_ptr<EventInfo>> m_evDataListeners;
+    uint64_t m_lastListenerId = 0; // guarded by m_mtxEvData
     std::optional<uint16_t> m_evClientId;
 
     template <uint16_t EventId, typename... Args>

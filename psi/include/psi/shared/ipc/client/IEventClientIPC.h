@@ -20,16 +20,17 @@ public:
     struct Listener final : std::enable_shared_from_this<Listener>, comm::Subscribable {
         using Identifier = typename std::list<WeakSubscription>::iterator;
 
-        Listener(IClientIPC &cl, std::list<WeakSubscription> &holder, uint16_t subId)
+        Listener(IClientIPC &cl, std::list<WeakSubscription> &holder, uint64_t listenerId)
             : m_process(cl)
             , m_holder(holder)
-            , m_subscriptionId(subId)
+            , m_listenerId(listenerId)
         {
         }
 
         ~Listener() override
         {
-            m_process.unsubscribeFromEventUpdates(m_subscriptionId);
+            // Only this listener: the client's other listeners and its event slot stay.
+            m_process.removeEventListener(m_listenerId);
             m_holder.erase(m_identifier);
         }
 
@@ -37,7 +38,7 @@ public:
         IClientIPC &m_process;
         std::list<WeakSubscription> &m_holder;
         Identifier m_identifier;
-        uint16_t m_subscriptionId;
+        uint64_t m_listenerId;
 
         friend class IEventClientIPC<EventId, Args...>;
     };
@@ -51,13 +52,13 @@ public: /// IPCEvent implementation
     comm::Subscription subscribe(OnEventUpdateFn &&fn) override
     {
         std::function<void(Args...)> f = std::forward<OnEventUpdateFn>(fn);
-        auto clientId = m_client.subscribeToEventUpdates<Args...>(Interface::s_event_id, f);
+        auto listenerId = m_client.subscribeToEventUpdates<Args...>(Interface::s_event_id, f);
 
-        if (!clientId.has_value()) {
+        if (!listenerId.has_value()) {
             return nullptr;
         }
 
-        auto listener = std::make_shared<Listener>(m_client, m_listeners, clientId.value());
+        auto listener = std::make_shared<Listener>(m_client, m_listeners, listenerId.value());
         m_listeners.emplace_front(listener);
         listener->m_identifier = m_listeners.begin();
         return std::dynamic_pointer_cast<comm::Subscribable>(listener);

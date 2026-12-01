@@ -40,6 +40,14 @@ IClientIPC::~IClientIPC()
     if (m_connectionDataThread.joinable()) {
         m_connectionDataThread.join();
     }
+
+    // Give the event slot back: EventSpace has a fixed number of them (and on Linux the shared
+    // memory outlives the process), so a slot kept by a destroyed client is lost for good.
+    if (m_evClientId.has_value()) {
+        m_evMemory->lock();
+        m_evMemory->read()->unregisterClient(m_evClientId.value());
+        m_evMemory->unlock();
+    }
 }
 
 bool IClientIPC::connect()
@@ -107,11 +115,16 @@ IClientIPC::IsServerAvailableAttribute::Interface &IClientIPC::isServerAvailable
     return m_isServerAvailableAttribute;
 }
 
-void IClientIPC::unsubscribeFromEventUpdates(uint16_t clientId)
+void IClientIPC::removeEventListener(uint64_t listenerId)
 {
-    m_evMemory->lock();
-    m_evMemory->read()->unregisterClient(clientId);
-    m_evMemory->unlock();
+    std::lock_guard<std::mutex> lock(m_mtxEvData);
+    for (auto itr = m_evDataListeners.begin(); itr != m_evDataListeners.end(); ++itr) {
+        if ((*itr)->listener_id == listenerId) {
+            (*itr)->active = false;
+            m_evDataListeners.erase(itr);
+            return;
+        }
+    }
 }
 
 void IClientIPC::updateConnectionStatus()
@@ -267,10 +280,10 @@ void IClientIPC::readEvData()
                 // Match listeners for the whole batch under one lock.
                 std::lock_guard<std::mutex> lock(m_mtxEvData);
                 for (auto &ev : batch) {
-                    std::vector<EventInfo *> targets;
+                    std::vector<std::shared_ptr<EventInfo>> targets;
                     for (auto &lsn : m_evDataListeners) {
                         if (lsn->event_id == ev.event_id) {
-                            targets.push_back(lsn.get());
+                            targets.push_back(lsn);
                         }
                     }
 
@@ -278,9 +291,11 @@ void IClientIPC::readEvData()
                         continue;
                     }
 
-                    tasks.emplace_back([targets = std::move(targets), local = ev.data, sz = ev.sz]() mutable {
-                        for (auto *lsn : targets) {
-                            lsn->event_fn(local.data(), sz);
+                    tasks.emplace_back([listeners = std::move(targets), local = ev.data, sz = ev.sz]() mutable {
+                        for (auto &lsn : listeners) {
+                            if (lsn->active) { // removed while this delivery was queued
+                                lsn->event_fn(local.data(), sz);
+                            }
                         }
                     });
                 }
