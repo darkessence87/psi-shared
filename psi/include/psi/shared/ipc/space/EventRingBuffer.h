@@ -44,7 +44,9 @@ public:
 #pragma clang diagnostic ignored "-Wunsafe-buffer-usage"
         std::memcpy(slot.data(), &event_id, sizeof(uint16_t));
         std::memcpy(slot.data() + sizeof(uint16_t), &sz, sizeof(uint16_t));
-        std::memcpy(slot.data() + HEADER, data, sz);
+        if (sz) { // an event without payload may pass a null data pointer
+            std::memcpy(slot.data() + HEADER, data, sz);
+        }
 #pragma clang diagnostic pop
 
         m_write = next;
