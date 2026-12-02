@@ -370,3 +370,33 @@ TEST(IPCClientServer_Tests, concurrent_calls_on_server_loop_keep_their_own_argum
 
     pool->interrupt();
 }
+
+// A subscription may outlive its client (e.g. a member declared before the client, or a client
+// reset first). Destroying it then must not touch the destroyed client or event object: the
+// listener used to reach both through plain references (ASan: heap-use-after-free).
+TEST(IPCClientServer_Tests, subscription_outliving_its_client_is_safe)
+{
+    TestServer server;
+    server.run();
+
+    std::atomic<int> received {0};
+    psi::comm::Subscription sub;
+    auto client = std::make_unique<TestClient>();
+    client->connect();
+    sub = client->voidEvent().subscribe([&received]() { ++received; });
+    EXPECT_TRUE(sub != nullptr);
+
+    server.notify_VoidEvent();
+    EXPECT_TRUE(waitFor([&received]() { return received.load() == 1; }));
+
+    client.reset(); // the client (and its events) go first
+    sub.reset();    // then the subscription
+
+    // a new client still works afterwards
+    TestClient client2;
+    client2.connect();
+    std::atomic<int> received2 {0};
+    auto sub2 = client2.voidEvent().subscribe([&received2]() { ++received2; });
+    server.notify_VoidEvent();
+    EXPECT_TRUE(waitFor([&received2]() { return received2.load() == 1; }));
+}

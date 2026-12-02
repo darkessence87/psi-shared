@@ -206,13 +206,13 @@ protected:
             }
         };
 
-        std::unique_lock<std::mutex> lock(m_mtxEvData);
+        std::unique_lock<std::mutex> lock(m_evListeners->mtx);
         if (!m_evSignal) {
             m_evSignal = makeSignal(signal_name::event(m_serviceName, m_evClientId.value()));
         }
-        const uint64_t listenerId = ++m_lastListenerId;
+        const uint64_t listenerId = ++m_evListeners->lastId;
         event_info->listener_id = listenerId;
-        m_evDataListeners.emplace_back(std::move(event_info));
+        m_evListeners->items.emplace_back(std::move(event_info));
         m_conditionEvData.notify_one();
 
         return listenerId;
@@ -366,7 +366,7 @@ private:
     SignalPtr m_callSignal;
     /// @brief Set by the server when a call result for this client is ready (created in connect()).
     SignalPtr m_cbSignal;
-    /// @brief Set by the server when an event is pushed to this client's ring; guarded by m_mtxEvData.
+    /// @brief Set by the server when an event is pushed to this client's ring; guarded by m_evListeners->mtx.
     SignalPtr m_evSignal;
 
     std::thread m_cbDataThread;
@@ -374,7 +374,6 @@ private:
     std::thread m_connectionDataThread;
 
     std::mutex m_mtxCbData;
-    std::mutex m_mtxEvData;
     std::mutex m_mtxConnection;
 
     std::condition_variable m_conditionCbData;
@@ -399,9 +398,33 @@ private:
         /// @brief Cleared on removal: a delivery already queued for this listener is skipped.
         std::atomic<bool> active = true;
     };
-    /// @brief Shared with queued deliveries, so removing a listener never frees one in use.
-    std::list<std::shared_ptr<EventInfo>> m_evDataListeners;
-    uint64_t m_lastListenerId = 0; // guarded by m_mtxEvData
+    /**
+     * @brief The client's event listeners, owned through a shared_ptr.
+     *
+     * A subscription (IEventClientIPC::Listener) keeps only a weak_ptr to it, the same way
+     * comm::Event listeners keep a weak_ptr to their list: a subscription that outlives its
+     * client finds it gone and touches nothing, instead of using the destroyed client.
+     */
+    struct EventListeners final {
+        /// @brief Guards everything here; also the mutex of m_conditionEvData waits and of m_evSignal.
+        std::mutex mtx;
+        /// @brief Shared with queued deliveries, so removing a listener never frees one in use.
+        std::list<std::shared_ptr<EventInfo>> items;
+        uint64_t lastId = 0;
+
+        void remove(uint64_t listenerId)
+        {
+            std::lock_guard<std::mutex> lock(mtx);
+            for (auto itr = items.begin(); itr != items.end(); ++itr) {
+                if ((*itr)->listener_id == listenerId) {
+                    (*itr)->active = false;
+                    items.erase(itr);
+                    return;
+                }
+            }
+        }
+    };
+    std::shared_ptr<EventListeners> m_evListeners = std::make_shared<EventListeners>();
     std::optional<uint16_t> m_evClientId;
 
     template <uint16_t EventId, typename... Args>

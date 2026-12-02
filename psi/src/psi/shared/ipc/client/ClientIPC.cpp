@@ -99,7 +99,7 @@ void IClientIPC::disconnect()
     }
 
     {
-        std::lock_guard<std::mutex> lock(m_mtxEvData);
+        std::lock_guard<std::mutex> lock(m_evListeners->mtx);
         if (m_evSignal) {
             m_evSignal->notify();
         }
@@ -117,14 +117,7 @@ IClientIPC::IsServerAvailableAttribute::Interface &IClientIPC::isServerAvailable
 
 void IClientIPC::removeEventListener(uint64_t listenerId)
 {
-    std::lock_guard<std::mutex> lock(m_mtxEvData);
-    for (auto itr = m_evDataListeners.begin(); itr != m_evDataListeners.end(); ++itr) {
-        if ((*itr)->listener_id == listenerId) {
-            (*itr)->active = false;
-            m_evDataListeners.erase(itr);
-            return;
-        }
-    }
+    m_evListeners->remove(listenerId);
 }
 
 void IClientIPC::updateConnectionStatus()
@@ -238,9 +231,9 @@ void IClientIPC::readEvData()
                 // No listener yet: sleep until one subscribes (subscribeToEventUpdates notifies)
                 // or disconnect(). With listeners this predicate is true and the call returns at
                 // once (the signal wait below does the waiting).
-                std::unique_lock<std::mutex> lock(m_mtxEvData);
+                std::unique_lock<std::mutex> lock(m_evListeners->mtx);
                 m_conditionEvData.wait_for(lock, std::chrono::milliseconds(100), [this]() {
-                    return (!m_evDataListeners.empty() && m_evClientId.has_value()) || !m_isActive;
+                    return (!m_evListeners->items.empty() && m_evClientId.has_value()) || !m_isActive;
                 });
                 evSignal = m_evSignal.get(); // never replaced once created
             }
@@ -278,10 +271,10 @@ void IClientIPC::readEvData()
                 popped = true;
 
                 // Match listeners for the whole batch under one lock.
-                std::lock_guard<std::mutex> lock(m_mtxEvData);
+                std::lock_guard<std::mutex> lock(m_evListeners->mtx);
                 for (auto &ev : batch) {
                     std::vector<std::shared_ptr<EventInfo>> targets;
-                    for (auto &lsn : m_evDataListeners) {
+                    for (auto &lsn : m_evListeners->items) {
                         if (lsn->event_id == ev.event_id) {
                             targets.push_back(lsn);
                         }
@@ -317,7 +310,7 @@ void IClientIPC::readEvData()
             // Without this wait the thread spins (the wait_for above returns at once while there
             // are listeners).
             if (!popped && m_isActive) {
-                idleWait(evSignal, m_mtxEvData, m_conditionEvData, m_isActive);
+                idleWait(evSignal, m_evListeners->mtx, m_conditionEvData, m_isActive);
             }
         }
     });
