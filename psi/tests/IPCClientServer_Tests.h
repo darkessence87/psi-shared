@@ -133,6 +133,13 @@ public:
         return INVOKE_SERVER_FN_RETURN<std::vector<std::string>>(CMD_A);
     }
 
+    /// Any method with a callback and an explicit timeout (INVOKE_SERVER_FN always uses 10 s).
+    template <typename Cb>
+    void call_with_timeout(uint16_t methodId, Cb cb, int timeoutMs)
+    {
+        callServer(psi::ipc::client::CallStruct<Cb>(methodId, std::move(cb)), timeoutMs);
+    }
+
     VoidEv &voidEvent() override
     {
         return m_void_event;

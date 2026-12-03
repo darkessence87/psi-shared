@@ -85,7 +85,9 @@ protected:
 
         // case 1: no args, no callback = empty call
         if constexpr (N == 0) {
-            pushCallWithNoArgs(args.methodId, m_callId, 0);
+            if (!pushCallWithNoArgs(args.methodId, m_callId, 0)) {
+                reportQueueFull(args.methodId);
+            }
         } else {
             using Last = std::tuple_element_t<N - 1, ArgsTuple>;
             constexpr bool has_cb = is_ipc_callback_v<Last>;
@@ -103,21 +105,26 @@ protected:
                             args_sz);
                     return;
                 }
-                pushCallWithArgs(args.args, args.methodId, m_callId, 0);
+                if (!pushCallWithArgs(args.args, args.methodId, m_callId, 0)) {
+                    reportQueueFull(args.methodId);
+                }
             } else {
                 using CallbackT = std::decay_t<std::tuple_element_t<N - 1, ArgsTuple>>;
                 CallbackT cb = std::get<N - 1>(args.args);
 
                 // case 3: no args, callback
                 if constexpr (N == 1) {
-                    auto cbIndex = pushCb(args.methodId, m_callId, std::move(cb), timeout);
+                    auto cbIndex = pushCb(args.methodId, m_callId, CallbackT(cb), timeout);
                     if (!cbIndex.has_value()) {
                         const auto error = std::format("Not enough space for callback processing, callId: {}", m_callId);
                         std::cout << error << std::endl;
                         cb.fail(IPCError::TransportFailure, error);
                         return;
                     }
-                    pushCallWithNoArgs(args.methodId, m_callId, cbIndex.value());
+                    if (!pushCallWithNoArgs(args.methodId, m_callId, cbIndex.value())) {
+                        cancelCb(cbIndex.value());
+                        cb.fail(IPCError::TransportFailure, reportQueueFull(args.methodId));
+                    }
                 } else {
                     // case 4: args, callback
                     auto argsWithoutCb = tuple_pop_back(args.args);
@@ -135,14 +142,17 @@ protected:
                         return;
                     }
                     
-                    auto cbIndex = pushCb(args.methodId, m_callId, std::move(cb), timeout);
+                    auto cbIndex = pushCb(args.methodId, m_callId, CallbackT(cb), timeout);
                     if (!cbIndex.has_value()) {
                         const auto error = std::format("Not enough space for callback processing, callId: {}", m_callId);
                         std::cout << error << std::endl;
                         cb.fail(IPCError::TransportFailure, error);
                         return;
                     }
-                    pushCallWithArgs(argsWithoutCb, args.methodId, m_callId, cbIndex.value());
+                    if (!pushCallWithArgs(argsWithoutCb, args.methodId, m_callId, cbIndex.value())) {
+                        cancelCb(cbIndex.value());
+                        cb.fail(IPCError::TransportFailure, reportQueueFull(args.methodId));
+                    }
                 }
             }
         }
@@ -246,16 +256,32 @@ private:
         return get_sm_object<C>(mem);
     }
 
-    void pushCallWithNoArgs(uint16_t methodId, uint64_t callId, uint16_t cbIndex)
+    /// @return false if the call queue is full (the server does not keep up): the call is not sent.
+    bool pushCallWithNoArgs(uint16_t methodId, uint64_t callId, uint16_t cbIndex)
     {
         uint8_t serializedCall[MAX_CALL_SZ] = {'\0'};
         IPCCallT<MAX_CALL_SZ> callInfo {callId, methodId, m_clientId, cbIndex, 0u};
         const auto n = callInfo.serialize(serializedCall);
         m_callMemory->lock();
-        m_callMemory->read()->push(serializedCall, n);
+        const bool pushed = m_callMemory->read()->push(serializedCall, n);
         m_callMemory->unlock();
         notifySignal(m_callSignal.get());
+        return pushed;
     }
+
+    /// Logs a call that could not be queued; returns the message.
+    std::string reportQueueFull(uint16_t methodId) const
+    {
+        auto error = std::format("Call queue is full, call is not sent: methodId: {}, clientId: {}, callId: {}",
+                                 methodId,
+                                 m_clientId,
+                                 m_callId);
+        std::cerr << error << std::endl;
+        return error;
+    }
+
+    /// Withdraws a callback registered by pushCb() whose call could not be sent.
+    void cancelCb(uint16_t cbIndex);
 
     template <typename... A>
     bool validateCall(const std::tuple<A...> &call_args, uint16_t& args_sz)
@@ -275,8 +301,9 @@ private:
         return true;
     }
 
+    /// @return false if the call queue is full (the server does not keep up): the call is not sent.
     template <typename... A>
-    void pushCallWithArgs(const std::tuple<A...> &call_args, uint16_t method_id, size_t call_id, uint16_t cb_index)
+    bool pushCallWithArgs(const std::tuple<A...> &call_args, uint16_t method_id, size_t call_id, uint16_t cb_index)
     {
         uint8_t serialized_call[MAX_CALL_SZ] = {};
 
@@ -284,9 +311,10 @@ private:
         uint32_t serialized_sz = call_info.serialize_with_args(serialized_call, call_args);
 
         m_callMemory->lock();
-        m_callMemory->read()->push(serialized_call, serialized_sz);
+        const bool pushed = m_callMemory->read()->push(serialized_call, serialized_sz);
         m_callMemory->unlock();
         notifySignal(m_callSignal.get());
+        return pushed;
     }
 
     template <typename CallbackT, typename = std::enable_if_t<is_ipc_callback_v<std::decay_t<CallbackT>>>>
@@ -296,7 +324,7 @@ private:
         using CallbackType = std::decay_t<CallbackT>;
 
         m_cbMemory->lock();
-        const auto cbIndex = m_cbMemory->read()->pushCallback();
+        const auto cbIndex = m_cbMemory->read()->pushCallback(m_clientId, callId);
         m_cbMemory->unlock();
 
         if (!cbIndex.has_value()) {
@@ -305,22 +333,12 @@ private:
 
         CallbackInfo cbInfo;
         cbInfo.timeout = std::chrono::high_resolution_clock().now() + std::chrono::milliseconds(timeout);
+        cbInfo.timeoutMs = timeout;
         cbInfo.cbIndex = cbIndex.value();
-        cbInfo.fn = [this, methodId, callId, cb_ = std::move(cb), cbIndex_ = cbIndex.value(), timeout](uint8_t *data) {
-            if (data == nullptr) {
-                const std::string error_msg = std::format("IPC timeout ({} ms), methodId: {}, clientId: {}, callId: {}",
-                                                          timeout,
-                                                          methodId,
-                                                          m_clientId,
-                                                          callId);
-                std::cerr << error_msg << std::endl;
-                m_cbMemory->lock();
-                m_cbMemory->read()->clearCallback(cbIndex_);
-                m_cbMemory->unlock();
-                cb_.fail(IPCError::Timeout, error_msg);
-                return;
-            }
-
+        cbInfo.callInfo = std::format("methodId: {}, clientId: {}, callId: {}", methodId, m_clientId, callId);
+        // Neither function refers to the client: they may run on the loop after it is gone.
+        cbInfo.onFail = [cb_ = cb](uint16_t error_code, const std::string &error_msg) { cb_.fail(error_code, error_msg); };
+        cbInfo.onData = [cb_ = std::move(cb)](uint8_t *data) {
             uint16_t error_code = 0;
             std::string error_msg;
             typename CallbackType::ArgsTuple args;
@@ -383,11 +401,19 @@ private:
     IsServerAvailableAttribute m_isServerAvailableAttribute;
 
     struct CallbackInfo final {
-        using Callback = std::function<void(uint8_t *)>;
         uint16_t cbIndex = 0;
         std::chrono::time_point<std::chrono::high_resolution_clock> timeout;
-        Callback fn;
+        int timeoutMs = 0;
+        /// "methodId: .., clientId: .., callId: .." for error messages.
+        std::string callInfo;
+        /// The result arrived (it may still carry an error from the server).
+        std::function<void(uint8_t *)> onData;
+        /// No result: the call timed out or the client disconnected.
+        std::function<void(uint16_t, const std::string &)> onFail;
     };
+
+    /// Fails every call still waiting for its result (the client is disconnecting).
+    void failPendingCalls();
     std::list<std::unique_ptr<CallbackInfo>> m_cbDataSubs;
 
     struct EventInfo final {

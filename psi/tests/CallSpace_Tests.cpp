@@ -175,3 +175,23 @@ TEST(CallSpaceTests, SmManagers_create_all_types)
     EXPECT_TRUE(i_sm_managers::create<EventSpace_C_32>("t") != nullptr);
     EXPECT_TRUE(i_sm_managers::create<EventSpace_C_64>("t") != nullptr);
 }
+
+TEST(CallSpaceTests, SmObject_write)
+{
+    using namespace psi;
+    using namespace psi::ipc;
+    auto mgr = i_sm_managers::create<CallSpace_Default>("SmObjectWriteTest");
+    auto space = std::make_unique<CallSpace_Default>();
+    mgr->loadToShared(space.get(), sizeof(CallSpace_Default));
+
+    auto typed = std::dynamic_pointer_cast<i_typed_sm_manager<CallSpace_Default>>(mgr);
+    ASSERT_TRUE(typed != nullptr);
+    auto obj = typed->getSharedMemory();
+
+    EXPECT_FALSE(obj->write(nullptr));
+
+    auto updated = std::make_unique<CallSpace_Default>();
+    updated->setAvailable(true);
+    EXPECT_TRUE(obj->write(updated.get()));
+    EXPECT_TRUE(obj->read()->isAvailable());
+}

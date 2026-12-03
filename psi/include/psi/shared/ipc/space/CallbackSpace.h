@@ -54,11 +54,18 @@ public:
         return m_cbData[cbIndex][STATUS_INDEX] == uint8_t(DataState::Ready);
     }
 
-    std::optional<uint16_t> pushCallback() noexcept
+    /**
+     * @brief Reserve a free slot for the result of call @p callId of client @p clientId.
+     *
+     * The slot remembers its call: updateCallback() accepts only that call's result. Without it a
+     * late result of a timed-out call landed in the slot already reused by the next call.
+     */
+    std::optional<uint16_t> pushCallback(uint16_t clientId, uint64_t callId) noexcept
     {
         for (uint16_t i = 0; i < MAX_QUEUE_SIZE; ++i) {
             if (m_cbData[i][STATUS_INDEX] == uint8_t(DataState::NoData)) {
                 m_cbData[i][STATUS_INDEX] = uint8_t(DataState::Pending);
+                m_owners[i] = SlotOwner {callId, clientId};
                 return i;
             }
         }
@@ -66,15 +73,25 @@ public:
         return std::nullopt;
     }
 
-    void updateCallback(uint16_t cbIndex, const uint8_t *data, const uint16_t sz) noexcept
+    /**
+     * @brief Store the result of call @p callId of client @p clientId.
+     * @return false if the slot does not wait for exactly this call (e.g. the call timed out and
+     *         the slot was freed or reused) or the data does not fit; nothing is written then.
+     */
+    bool updateCallback(uint16_t cbIndex, uint16_t clientId, uint64_t callId, const uint8_t *data, const uint16_t sz) noexcept
     {
         if (cbIndex >= MAX_QUEUE_SIZE || sz > MAX_DATA_LENGTH) {
-            return;
+            return false;
         }
 
         auto &cb = m_cbData[cbIndex];
         if (cb[STATUS_INDEX] != uint8_t(DataState::Pending)) {
-            return;
+            return false;
+        }
+
+        const auto &owner = m_owners[cbIndex];
+        if (owner.callId != callId || owner.clientId != clientId) {
+            return false;
         }
 
 #pragma clang diagnostic push
@@ -85,6 +102,7 @@ public:
 #pragma clang diagnostic pop
 
         cb[STATUS_INDEX] = uint8_t(DataState::Ready);
+        return true;
     }
 
     std::optional<CallbackView> popCallback(uint16_t cbIndex) noexcept
@@ -100,6 +118,7 @@ public:
         }
 
         cb[STATUS_INDEX] = uint8_t(DataState::NoData);
+        m_owners[cbIndex] = SlotOwner {};
         uint16_t cb_data_size;
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wunsafe-buffer-usage-in-libc-call"
@@ -117,10 +136,17 @@ public:
         }
 
         m_cbData[cbIndex].fill(0);
+        m_owners[cbIndex] = SlotOwner {};
     }
 
 private:
+    struct SlotOwner {
+        uint64_t callId = 0;
+        uint16_t clientId = 0;
+    };
+
     CallbackData m_cbData {};
+    std::array<SlotOwner, MAX_QUEUE_SIZE> m_owners {};
     volatile bool m_isAvailable = false;
 };
 

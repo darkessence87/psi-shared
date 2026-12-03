@@ -2,11 +2,13 @@
 #pragma once
 
 #include <assert.h>
+#include <cstdlib>
 #include <map>
 #include <mutex>
 
 #ifdef __linux__
 #include <fcntl.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #endif
 
@@ -39,18 +41,22 @@ public:
 
     static std::shared_ptr<sm_manager_impl> create(const std::string &name = std::string{})
     {
-        // Static mutex protects concurrent first-call initialization.
-        static std::mutex s_createMutex;
-        static auto *managers = new std::map<std::string, std::shared_ptr<sm_manager_impl<C>>>();
+        auto &reg = registry();
 
-        std::lock_guard<std::mutex> guard(s_createMutex);
-        auto itr = managers->find(name);
-        if (itr != managers->end()) {
+        std::lock_guard<std::mutex> guard(reg.mtx);
+        auto itr = reg.managers.find(name);
+        if (itr != reg.managers.end()) {
             return itr->second;
         }
 
+#ifdef __linux__
+        // Managers are never destroyed (see registry()), so the segments are released at exit.
+        static std::once_flag s_atExit;
+        std::call_once(s_atExit, [] { std::atexit(&sm_manager_impl::releaseAllAtExit); });
+#endif
+
         auto mgr = std::make_shared<sm_manager_impl<C>>(name);
-        auto [it, _] = managers->emplace(name, mgr);
+        auto [it, _] = reg.managers.emplace(name, mgr);
         return it->second;
     }
 
@@ -120,6 +126,58 @@ public:
     }
 
 private:
+    struct Registry {
+        std::mutex mtx;
+        std::map<std::string, std::shared_ptr<sm_manager_impl<C>>> managers;
+    };
+
+    /// Never destroyed: managers are used until the very end of the process (no exit-time destructors).
+    static Registry &registry()
+    {
+        static auto *reg = new Registry();
+        return *reg;
+    }
+
+#ifdef __linux__
+    /**
+     * @brief Remove the segments no other process is attached to.
+     *
+     * A POSIX shared memory object lives until shm_unlink(), and nothing called it: every
+     * service left its segments in /dev/shm for good (~10 MB each with the default spaces).
+     * Windows drops a mapping with its last handle; this gives Linux the same lifetime.
+     *
+     * Each attached process holds a shared flock() on the segment (released by the kernel even
+     * if the process dies). At exit, an exclusive flock that succeeds means nobody else is
+     * attached: the name is removed. The mapping itself stays valid until the process ends, so
+     * threads still running are not affected. The segment's mutex keeps a process that is just
+     * attaching from racing with the removal.
+     *
+     * A forked child inherits the descriptor (and its lock) and the atexit handler: only the
+     * process that attached releases, so a child leaving with exit() does not remove its
+     * parent's segment. (A parent that exits while a forked child goes on using the segment
+     * does remove the name; the child keeps its mapping but new processes get a new segment.)
+     */
+    static void releaseAllAtExit()
+    {
+        auto &reg = registry();
+        std::lock_guard<std::mutex> guard(reg.mtx);
+        for (auto &[name, mgr] : reg.managers) {
+            mgr->releaseIfUnused();
+        }
+    }
+
+    void releaseIfUnused()
+    {
+        std::lock_guard<Mutex> lock(m_mutex);
+        if (m_fd == -1 || m_attachedPid != getpid()) {
+            return;
+        }
+        if (flock(m_fd, LOCK_EX | LOCK_NB) == 0) {
+            shm_unlink(mapFileName().c_str());
+        }
+    }
+#endif
+
     void freeMemory()
     {
         std::lock_guard<Mutex> lock(m_mutex);
@@ -135,6 +193,7 @@ private:
 #ifdef __linux__
         mapFile.id = shm_open(mapName, O_EXCL | O_RDWR, 0);
         if (mapFile.id != -1) {
+            flock(mapFile.id, LOCK_SH | LOCK_NB); // attached (see releaseIfUnused())
             // load shared object into memory space
             mapFile.handle = mmap(NULL, MAX_OBJECT_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, mapFile.id, 0);
             return mapFile;
@@ -163,6 +222,7 @@ private:
             std::cerr << "Could not create/open shared object: " << m_fileName << std::endl;
             return mapFile;
         }
+        flock(mapFile.id, LOCK_SH | LOCK_NB); // attached (see releaseIfUnused())
 
         // init shared object
         if (ftruncate(mapFile.id, MAX_OBJECT_SIZE) == -1) {
@@ -211,6 +271,10 @@ private:
 
         // std::cout << "size: " << sizeof(C) << ", max_size: " << MAX_OBJECT_SIZE << std::endl;
         m_sharedObject = std::make_shared<sm_object_impl<C>>(MAX_OBJECT_SIZE, mapFile);
+#ifdef __linux__
+        m_fd = mapFile.id;
+        m_attachedPid = getpid();
+#endif
     }
 
     std::string mapFileName() const
@@ -223,6 +287,11 @@ private:
     std::string m_fileName;
     Mutex m_mutex;
     std::shared_ptr<sm_object_impl<C>> m_sharedObject;
+#ifdef __linux__
+    /// The current segment's descriptor (owned by m_sharedObject), holding this process's flock.
+    int m_fd = -1;
+    pid_t m_attachedPid = 0;
+#endif
 
 private:
     sm_manager_impl(const sm_manager_impl &) = delete;

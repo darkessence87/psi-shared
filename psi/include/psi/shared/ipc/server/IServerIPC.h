@@ -68,21 +68,22 @@ private:
                 // (with the std::function inside) for every call.
                 const MemberFnWrapper<T> *fn = &fnItr->second;
                 const uint16_t clientId = ipcCall.m_client_id;
+                const uint64_t callId = ipcCall.m_call_id;
                 const uint16_t cbIndex = ipcCall.m_cb_index;
                 if (m_loop) {
                     // Runs later on the loop: copy the arguments (one allocation for data + count).
                     auto callData = std::make_shared<uint8_t[]>(callSz);
                     std::memcpy(callData.get(), queue + i, callSz);
-                    m_loop->invoke(m_guard.invoke([this, fn, data = std::move(callData), clientId, cbIndex]() {
-                        (*fn)(server(), data.get(), m_guard.invoke([this, clientId, cbIndex](auto... args) {
-                            this->onCallback(clientId, cbIndex, args...);
+                    m_loop->invoke(m_guard.invoke([this, fn, data = std::move(callData), clientId, callId, cbIndex]() {
+                        (*fn)(server(), data.get(), m_guard.invoke([this, clientId, callId, cbIndex](auto... args) {
+                            this->onCallback(clientId, callId, cbIndex, args...);
                         }));
                     }));
                 } else {
                     // Synchronous: the arguments are deserialized before this returns, so they are
                     // read in place from the queue.
-                    (*fn)(server(), queue + i, m_guard.invoke([this, clientId, cbIndex](auto... args) {
-                        this->onCallback(clientId, cbIndex, args...);
+                    (*fn)(server(), queue + i, m_guard.invoke([this, clientId, callId, cbIndex](auto... args) {
+                        this->onCallback(clientId, callId, cbIndex, args...);
                     }));
                 }
             } else {

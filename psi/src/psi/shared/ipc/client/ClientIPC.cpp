@@ -120,6 +120,18 @@ void IClientIPC::removeEventListener(uint64_t listenerId)
     m_evListeners->remove(listenerId);
 }
 
+void IClientIPC::cancelCb(uint16_t cbIndex)
+{
+    {
+        std::lock_guard<std::mutex> lock(m_mtxCbData);
+        m_cbDataSubs.remove_if([cbIndex](const auto &sub) { return sub->cbIndex == cbIndex; });
+    }
+
+    m_cbMemory->lock();
+    m_cbMemory->read()->clearCallback(cbIndex);
+    m_cbMemory->unlock();
+}
+
 void IClientIPC::updateConnectionStatus()
 {
     m_callMemory->lock();
@@ -160,15 +172,22 @@ void IClientIPC::readCbData()
             IPCConfig::User_CallbackSpace *cbSpace = nullptr;
             for (auto itr = m_cbDataSubs.begin(); itr != m_cbDataSubs.end();) {
                 auto *sub = itr->get();
-                if (sub->timeout < now || !m_isActive) {
-                    callbacks.emplace_back([fn = std::move(sub->fn)]() { fn(nullptr); });
-                    itr = m_cbDataSubs.erase(itr);
-                    continue;
-                }
 
                 if (!cbSpace) {
                     m_cbMemory->lock();
                     cbSpace = m_cbMemory->read();
+                }
+
+                if (sub->timeout < now) {
+                    // Free the slot: the server's late result for this call is then refused.
+                    cbSpace->clearCallback(sub->cbIndex);
+                    auto error_msg = std::format("IPC timeout ({} ms), {}", sub->timeoutMs, sub->callInfo);
+                    std::cerr << error_msg << std::endl;
+                    callbacks.emplace_back([fn = std::move(sub->onFail), msg = std::move(error_msg)]() {
+                        fn(IPCError::Timeout, msg);
+                    });
+                    itr = m_cbDataSubs.erase(itr);
+                    continue;
                 }
 
                 std::shared_ptr<uint8_t[]> cb_data;
@@ -183,7 +202,7 @@ void IClientIPC::readCbData()
                 }
 
                 if (cb_data) {
-                    callbacks.emplace_back([fn = std::move(sub->fn), cb_data]() { fn(cb_data.get()); });
+                    callbacks.emplace_back([fn = std::move(sub->onData), cb_data]() { fn(cb_data.get()); });
                     itr = m_cbDataSubs.erase(itr);
                 } else {
                     ++itr;
@@ -211,7 +230,40 @@ void IClientIPC::readCbData()
                 idleWait(m_cbSignal.get(), m_mtxCbData, m_conditionCbData, m_isActive);
             }
         }
+
+        failPendingCalls();
     });
+}
+
+void IClientIPC::failPendingCalls()
+{
+    std::list<std::unique_ptr<CallbackInfo>> pending;
+    {
+        std::lock_guard<std::mutex> lock(m_mtxCbData);
+        pending.swap(m_cbDataSubs);
+    }
+    if (pending.empty()) {
+        return;
+    }
+
+    // Their slots are freed, so results that still come are refused by the server side.
+    m_cbMemory->lock();
+    auto *cbSpace = m_cbMemory->read();
+    for (const auto &sub : pending) {
+        cbSpace->clearCallback(sub->cbIndex);
+    }
+    m_cbMemory->unlock();
+
+    for (auto &sub : pending) {
+        auto error_msg = std::format("IPC client disconnected before the result arrived, {}", sub->callInfo);
+        std::cerr << error_msg << std::endl;
+        auto task = [fn = std::move(sub->onFail), msg = std::move(error_msg)]() { fn(IPCError::TransportFailure, msg); };
+        if (m_loop) {
+            m_loop->invoke(std::move(task));
+        } else {
+            task();
+        }
+    }
 }
 
 void IClientIPC::readEvData()

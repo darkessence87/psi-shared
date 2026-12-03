@@ -73,7 +73,11 @@ void IServerIPCBase::readMemory()
     onReadCallMemory(buffer.get(), dataSz);
 }
 
-void IServerIPCBase::onCallback(uint16_t clientId, std::optional<uint16_t> cbIndex, const uint8_t *cbData, uint16_t cbLen)
+void IServerIPCBase::onCallback(uint16_t clientId,
+                                uint64_t callId,
+                                std::optional<uint16_t> cbIndex,
+                                const uint8_t *cbData,
+                                uint16_t cbLen)
 {
     if (!cbIndex.has_value()) {
         return;
@@ -81,8 +85,15 @@ void IServerIPCBase::onCallback(uint16_t clientId, std::optional<uint16_t> cbInd
 
     auto mem = m_cbMemory->getSharedMemory();
     mem->lock();
-    mem->read()->updateCallback(cbIndex.value(), cbData, cbLen);
+    const bool stored = mem->read()->updateCallback(cbIndex.value(), clientId, callId, cbData, cbLen);
     mem->unlock();
+
+    if (!stored) {
+        // The client stopped waiting (timeout) and may have reused the slot for another call.
+        std::cerr << "[IServerIPCBase] result dropped, the client no longer waits for it: clientId: " << clientId
+                  << ", callId: " << callId << ", cbIndex: " << cbIndex.value() << std::endl;
+        return;
+    }
 
     wakeCallbackClient(clientId);
 }

@@ -54,7 +54,11 @@ public:
 
 protected:
     virtual void onReadCallMemory(uint8_t *, uint32_t) = 0;
-    void onCallback(uint16_t clientId, std::optional<uint16_t> cbIndex, const uint8_t *cbData, uint16_t cbLen);
+    void onCallback(uint16_t clientId,
+                    uint64_t callId,
+                    std::optional<uint16_t> cbIndex,
+                    const uint8_t *cbData,
+                    uint16_t cbLen);
 
     template <typename... Args>
     void notifyEvent(uint16_t event_id, Args... args)

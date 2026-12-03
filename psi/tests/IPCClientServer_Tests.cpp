@@ -400,3 +400,421 @@ TEST(IPCClientServer_Tests, subscription_outliving_its_client_is_safe)
     server.notify_VoidEvent();
     EXPECT_TRUE(waitFor([&received2]() { return received2.load() == 1; }));
 }
+
+namespace {
+/// Answers CMD_7 (call_VectorCb) only after a delay.
+class SlowServer : public TestServer
+{
+public:
+    explicit SlowServer(std::chrono::milliseconds delay)
+        : m_delay(delay)
+    {
+    }
+
+    void call_VectorCb(VectorCb cb) override
+    {
+        std::this_thread::sleep_for(m_delay);
+        TestServer::call_VectorCb(cb);
+    }
+
+private:
+    std::chrono::milliseconds m_delay;
+};
+} // namespace
+
+TEST(IPCClientServer_Tests, late_response_of_timed_out_call_does_not_reach_the_next_call)
+{
+    SlowServer server(std::chrono::milliseconds(400));
+    TestClient client;
+    server.run();
+    client.connect();
+
+    // Call A times out on the client while the server is still working on it.
+    std::atomic<int> aCalls = 0;
+    std::atomic<uint16_t> aError = 0;
+    client.call_with_timeout(ITest::CMD_7,
+                             ITest::VectorCb([&](uint16_t err, std::string, std::vector<uint64_t>) {
+                                 aError = err;
+                                 ++aCalls;
+                             }),
+                             50);
+    for (int i = 0; i < 100 && aCalls == 0; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    EXPECT_EQ(aCalls.load(), 1);
+    EXPECT_EQ(aError.load(), uint16_t(psi::ipc::IPCError::Timeout));
+
+    // Call B takes the freed callback slot; A's late answer must not be delivered to it.
+    std::mutex mtx;
+    std::condition_variable cv;
+    int bCalls = 0;
+    uint16_t bError = 0;
+    std::vector<std::string> bResult;
+    client.call_VectorStringCb(ITest::VectorStringCb([&](uint16_t err, std::string, std::vector<std::string> v) {
+        std::lock_guard<std::mutex> lock(mtx);
+        bError = err;
+        bResult = std::move(v);
+        ++bCalls;
+        cv.notify_all();
+    }));
+
+    std::unique_lock<std::mutex> lock(mtx);
+    cv.wait_for(lock, std::chrono::seconds(3), [&] { return bCalls > 0; });
+    EXPECT_EQ(bCalls, 1);
+    EXPECT_EQ(bError, uint16_t(0));
+    EXPECT_EQ(bResult, std::vector<std::string> {"a", "bb", "ccc", "dddd"});
+}
+
+namespace {
+// One service for all clients without a server. Every service costs ~10 MB of shared memory,
+// which on Linux is never removed: a service per test filled Docker's 64 MB /dev/shm (SIGBUS).
+const std::string LONELY_SERVICE = "LonelyService";
+
+/// Overwrites the service's call queue and callback slots with empty ones.
+template <typename C>
+void reset_space(const std::string &service)
+{
+    auto mgr = psi::i_sm_managers::create<C>(service);
+    auto fresh = std::make_unique<C>();
+    if (!mgr->isShared()) {
+        mgr->loadToShared(fresh.get(), sizeof(C));
+        return;
+    }
+    mgr->loadFromShared();
+    auto obj = std::dynamic_pointer_cast<psi::i_typed_sm_manager<C>>(mgr)->getSharedMemory();
+    obj->lock();
+    obj->write(fresh.get());
+    obj->unlock();
+}
+
+struct FreshLonelyService {
+    FreshLonelyService()
+    {
+        reset_space<psi::ipc::IPCConfig::User_CallSpace>(LONELY_SERVICE);
+        reset_space<psi::ipc::IPCConfig::User_CallbackSpace>(LONELY_SERVICE);
+    }
+};
+
+/// A client of a service without a server, starting from an empty queue: what it sends stays queued.
+class LonelyClient : private FreshLonelyService, public psi::ipc::client::IClientIPC
+{
+public:
+    LonelyClient()
+        : psi::ipc::client::IClientIPC(LONELY_SERVICE, nullptr)
+    {
+    }
+
+    void big_call(const std::string &payload)
+    {
+        INVOKE_SERVER_FN(ITest::CMD_4, 0.0, true, payload, int8_t(0));
+    }
+
+    void empty_call()
+    {
+        INVOKE_SERVER_FN(ITest::CMD_1);
+    }
+
+    /// Fills the queue completely: big calls first, then the smallest call for the remainder
+    /// (a call without arguments, which is as small as any call can be).
+    void fill_queue()
+    {
+        const std::string payload(400, 'p');
+        for (int i = 0; i < 2000; ++i) {
+            big_call(payload);
+        }
+        for (int i = 0; i < 100; ++i) {
+            empty_call();
+        }
+    }
+
+    void cb_call(ITest::VoidCb cb, int timeoutMs)
+    {
+        callServer(psi::ipc::client::CallStruct<ITest::VoidCb>(ITest::CMD_2, std::move(cb)), timeoutMs);
+    }
+
+    void args_cb_call(ITest::VoidCb cb, int timeoutMs)
+    {
+        callServer(psi::ipc::client::CallStruct<uint8_t, std::string, std::vector<uint64_t>, ITest::VoidCb>(
+                       ITest::CMD_5, uint8_t(1), std::string("x"), std::vector<uint64_t> {1}, std::move(cb)),
+                   timeoutMs);
+    }
+};
+} // namespace
+
+TEST(IPCClientServer_Tests, call_with_full_queue_fails_at_once)
+{
+    LonelyClient client;
+    client.connect();
+
+    // Nobody reads the queue: fill it (512 KB by default). The calls that no longer fit are only logged.
+    client.fill_queue();
+
+    // A call with a callback is failed at once, not after its timeout...
+    int calls = 0;
+    uint16_t error = 0;
+    std::string message;
+    client.cb_call(ITest::VoidCb([&](uint16_t err, std::string msg) {
+                       ++calls;
+                       error = err;
+                       message = std::move(msg);
+                   }),
+                   100);
+    EXPECT_EQ(calls, 1);
+    EXPECT_EQ(error, uint16_t(psi::ipc::IPCError::TransportFailure));
+    EXPECT_CONTAINS(message, std::string("Call queue is full"));
+
+    int argsCalls = 0;
+    client.args_cb_call(ITest::VoidCb([&](uint16_t err, std::string) {
+                            ++argsCalls;
+                            EXPECT_EQ(err, uint16_t(psi::ipc::IPCError::TransportFailure));
+                        }),
+                        100);
+    EXPECT_EQ(argsCalls, 1);
+
+    // ...and its callback was withdrawn: no second (timeout) report later.
+    std::this_thread::sleep_for(std::chrono::milliseconds(400));
+    EXPECT_EQ(calls, 1);
+    EXPECT_EQ(argsCalls, 1);
+}
+
+TEST(IPCClientServer_Tests, call_fails_when_no_callback_slot_is_free)
+{
+    LonelyClient client;
+    client.connect();
+
+    // Every callback slot taken by calls that are never answered.
+    for (uint16_t i = 0; i < psi::ipc::IPCConfig::User_CallbackSpace::QUEUE_SIZE; ++i) {
+        client.cb_call(ITest::VoidCb([](uint16_t, std::string) {}), 60000);
+    }
+
+    int calls = 0;
+    std::string message;
+    client.cb_call(ITest::VoidCb([&](uint16_t err, std::string msg) {
+                       ++calls;
+                       EXPECT_EQ(err, uint16_t(psi::ipc::IPCError::TransportFailure));
+                       message = std::move(msg);
+                   }),
+                   60000);
+    EXPECT_EQ(calls, 1);
+    EXPECT_CONTAINS(message, std::string("Not enough space for callback processing"));
+
+    int argsCalls = 0;
+    client.args_cb_call(ITest::VoidCb([&](uint16_t, std::string) { ++argsCalls; }), 60000);
+    EXPECT_EQ(argsCalls, 1);
+}
+
+TEST(IPCClientServer_Tests, call_without_server_times_out)
+{
+    LonelyClient client;
+    client.connect();
+
+    std::mutex mtx;
+    std::condition_variable cv;
+    int calls = 0;
+    uint16_t error = 0;
+    std::string message;
+    client.cb_call(ITest::VoidCb([&](uint16_t err, std::string msg) {
+                       std::lock_guard<std::mutex> lock(mtx);
+                       ++calls;
+                       error = err;
+                       message = std::move(msg);
+                       cv.notify_all();
+                   }),
+                   50);
+
+    std::unique_lock<std::mutex> lock(mtx);
+    cv.wait_for(lock, std::chrono::seconds(2), [&] { return calls > 0; });
+    EXPECT_EQ(calls, 1);
+    EXPECT_EQ(error, uint16_t(psi::ipc::IPCError::Timeout));
+    EXPECT_CONTAINS(message, std::string("IPC timeout (50 ms)"));
+}
+
+namespace {
+/// Rejects CMD_2 (call_NoArgs_VoidCb) with an error and a message.
+class RejectingServer : public TestServer
+{
+public:
+    void call_NoArgs_VoidCb(VoidCb cb) override
+    {
+        cb.fail(psi::ipc::IPCError::InvalidPayload, "rejected by the server");
+    }
+};
+} // namespace
+
+TEST(IPCClientServer_Tests, server_error_and_message_reach_the_client)
+{
+    RejectingServer server;
+    TestClient client;
+    server.run();
+    client.connect();
+
+    std::mutex mtx;
+    std::condition_variable cv;
+    int calls = 0;
+    uint16_t error = 0;
+    std::string message;
+    client.call_NoArgs_VoidCb(ITest::VoidCb([&](uint16_t err, std::string msg) {
+        std::lock_guard<std::mutex> lock(mtx);
+        ++calls;
+        error = err;
+        message = std::move(msg);
+        cv.notify_all();
+    }));
+
+    std::unique_lock<std::mutex> lock(mtx);
+    cv.wait_for(lock, std::chrono::seconds(3), [&] { return calls > 0; });
+    EXPECT_EQ(calls, 1);
+    EXPECT_EQ(error, uint16_t(psi::ipc::IPCError::InvalidPayload));
+    EXPECT_EQ(message, std::string("rejected by the server"));
+}
+
+TEST(IPCClientServer_Tests, unknown_method_is_not_answered)
+{
+    TestServer server;
+    TestClient client;
+    server.run();
+    client.connect();
+
+    // CMD_B is not in the server's map: the server logs it, the client's call times out.
+    std::mutex mtx;
+    std::condition_variable cv;
+    int calls = 0;
+    uint16_t error = 0;
+    client.call_with_timeout(ITest::CMD_B,
+                             ITest::VoidCb([&](uint16_t err, std::string) {
+                                 std::lock_guard<std::mutex> lock(mtx);
+                                 ++calls;
+                                 error = err;
+                                 cv.notify_all();
+                             }),
+                             100);
+
+    std::unique_lock<std::mutex> lock(mtx);
+    cv.wait_for(lock, std::chrono::seconds(3), [&] { return calls > 0; });
+    EXPECT_EQ(calls, 1);
+    EXPECT_EQ(error, uint16_t(psi::ipc::IPCError::Timeout));
+}
+
+TEST(IPCClientServer_Tests, call_with_return_throws_on_failure)
+{
+    // INVOKE_SERVER_FN_RETURN turns a failed call into an exception.
+    class ReturnClient : public psi::ipc::client::IClientIPC
+    {
+    public:
+        ReturnClient()
+            : psi::ipc::client::IClientIPC(LONELY_SERVICE, nullptr)
+        {
+        }
+
+        std::string call()
+        {
+            return callServerWithReturn<std::string>(psi::ipc::client::CallStruct<>(ITest::CMD_A));
+        }
+    };
+
+    // It always waits up to 10 s for an answer, so fail it at once with a full queue instead.
+    ReturnClient client;
+    client.connect();
+    bool thrown = false;
+    {
+        LonelyClient filler;
+        filler.connect();
+        filler.fill_queue();
+    }
+    try {
+        client.call();
+    } catch (const std::runtime_error &e) {
+        thrown = true;
+        EXPECT_CONTAINS(std::string(e.what()), std::string("Call queue is full"));
+    }
+    EXPECT_TRUE(thrown);
+}
+
+TEST(IPCClientServer_Tests, oversized_call_without_callback_is_not_sent)
+{
+    int calls = 0; // outlives the client: its pending call is failed when the client goes
+    LonelyClient client;
+    EXPECT_TRUE(client.connect());
+    EXPECT_TRUE(client.connect()); // already connected
+
+    // Too big for one call: rejected before it reaches the queue (only logged, there is no callback).
+    client.big_call(std::string(3000, 'x'));
+    // The queue still takes a normal call afterwards.
+    client.cb_call(ITest::VoidCb([&](uint16_t, std::string) { ++calls; }), 60000);
+    EXPECT_EQ(calls, 0); // queued, waiting for a server that never comes
+}
+
+TEST(IPCClientServer_Tests, pending_calls_fail_on_disconnect)
+{
+    // Used to be dropped without a word: the reader thread left before reporting them.
+    int calls = 0;
+    uint16_t error = 0;
+    std::string message;
+    {
+        LonelyClient client;
+        client.connect();
+        client.cb_call(ITest::VoidCb([&](uint16_t err, std::string msg) {
+                           ++calls;
+                           error = err;
+                           message = std::move(msg);
+                       }),
+                       60000);
+        EXPECT_EQ(calls, 0);
+
+        client.disconnect();
+        EXPECT_EQ(calls, 1);
+        EXPECT_EQ(error, uint16_t(psi::ipc::IPCError::TransportFailure));
+        EXPECT_CONTAINS(message, std::string("IPC client disconnected before the result arrived"));
+    }
+    EXPECT_EQ(calls, 1); // not reported twice
+
+    // Destroying a connected client does the same.
+    int destroyedCalls = 0;
+    {
+        LonelyClient client;
+        client.connect();
+        client.cb_call(ITest::VoidCb([&](uint16_t err, std::string) {
+                           ++destroyedCalls;
+                           EXPECT_EQ(err, uint16_t(psi::ipc::IPCError::TransportFailure));
+                       }),
+                       60000);
+    }
+    EXPECT_EQ(destroyedCalls, 1);
+}
+
+TEST(IPCClientServer_Tests, blocked_call_with_return_throws_on_disconnect)
+{
+    class ReturnClient : public psi::ipc::client::IClientIPC
+    {
+    public:
+        ReturnClient()
+            : psi::ipc::client::IClientIPC(LONELY_SERVICE, nullptr)
+        {
+        }
+
+        std::string call()
+        {
+            return callServerWithReturn<std::string>(psi::ipc::client::CallStruct<>(ITest::CMD_A));
+        }
+    };
+
+    { LonelyClient reset; } // empty queue and slots
+    ReturnClient client;
+    client.connect();
+
+    std::string what;
+    std::thread caller([&] {
+        try {
+            client.call(); // no server: would wait 10 s
+        } catch (const std::exception &e) {
+            what = e.what();
+        }
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    const auto start = std::chrono::steady_clock::now();
+    client.disconnect();
+    caller.join();
+
+    EXPECT_CONTAINS(what, std::string("IPC client disconnected before the result arrived"));
+    EXPECT_TRUE(std::chrono::steady_clock::now() - start < std::chrono::seconds(2));
+}
