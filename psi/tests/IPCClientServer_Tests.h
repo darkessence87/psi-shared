@@ -70,8 +70,8 @@ public:
 class TestClient : public ITest, public psi::ipc::client::IClientIPC
 {
 public:
-    TestClient()
-        : psi::ipc::client::IClientIPC("TestService", nullptr)
+    explicit TestClient(const std::string &service = "TestService")
+        : psi::ipc::client::IClientIPC(service, nullptr)
         , m_void_event(*this)
         , m_complex_event(*this)
         , m_vector_event(*this)
@@ -170,8 +170,8 @@ private:
 class TestServer : public ITest, public psi::ipc::server::IServerIPC<TestServer>
 {
 public:
-    TestServer(std::shared_ptr<psi::thread::ILoop> loop = nullptr)
-        : psi::ipc::server::IServerIPC<TestServer>("TestService", loop)
+    TestServer(std::shared_ptr<psi::thread::ILoop> loop = nullptr, const std::string &service = "TestService")
+        : psi::ipc::server::IServerIPC<TestServer>(service, loop)
         , m_void_event(*this)
         , m_complex_event(*this)
         , m_vector_event(*this)

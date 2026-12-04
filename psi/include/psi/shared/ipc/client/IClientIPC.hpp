@@ -24,6 +24,10 @@
 
 #include "Types.h"
 
+namespace psi {
+class ProcessLease;
+}
+
 namespace psi::ipc::client {
 
 template <typename C>
@@ -44,9 +48,7 @@ public:
         , m_callSignal(makeSignal(signal_name::call(name)))
     {
         if (!m_evClientId.has_value()) {
-            m_evMemory->lock();
-            m_evClientId = m_evMemory->read()->registerClient();
-            m_evMemory->unlock();
+            m_evClientId = registerEventSlot();
         }
         if (m_evClientId.has_value()) {
             m_evSignal = makeSignal(signal_name::event(m_serviceName, m_evClientId.value()));
@@ -187,9 +189,7 @@ protected:
     std::optional<uint64_t> subscribeToEventUpdates(uint16_t event_id, std::function<void(Args...)> onNotify)
     {
         if (!m_evClientId.has_value()) {
-            m_evMemory->lock();
-            m_evClientId = m_evMemory->read()->registerClient();
-            m_evMemory->unlock();
+            m_evClientId = registerEventSlot();
 
             if (!m_evClientId.has_value())
                 return std::nullopt;
@@ -230,6 +230,15 @@ protected:
 
     /// @brief Remove one listener; other listeners and the client's event slot stay.
     void removeEventListener(uint64_t listenerId);
+
+private:
+    /**
+     * @brief Claim a free event slot in EventSpace, together with its lease.
+     *
+     * A slot is free when nobody holds its lease: never used, given back, or left registered by
+     * a client that is gone (killed, or exited without running its destructor).
+     */
+    std::optional<uint16_t> registerEventSlot();
 
 private:
     template <typename C>
@@ -452,6 +461,9 @@ private:
     };
     std::shared_ptr<EventListeners> m_evListeners = std::make_shared<EventListeners>();
     std::optional<uint16_t> m_evClientId;
+    /// Held while this client owns its event slot; the system drops it when the process ends,
+    /// so the slot of a killed client is taken over by the next client (registerEventSlot()).
+    std::shared_ptr<psi::ProcessLease> m_evLease;
 
     template <uint16_t EventId, typename... Args>
     friend class IEventClientIPC;

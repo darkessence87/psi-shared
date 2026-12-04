@@ -54,6 +54,22 @@ public:
         return std::nullopt;
     }
 
+    /**
+     * @brief Take slot @p clientId, registered or not, with an empty ring.
+     *
+     * For a client that holds the slot's lease: a slot still registered then belongs to a client
+     * that is gone (killed, or exited without its destructor) and is reused.
+     */
+    bool takeClientSlot(uint16_t clientId)
+    {
+        if (clientId >= MAX_CLIENTS_SIZE) {
+            return false;
+        }
+        m_registeredClients.set(clientId);
+        m_clients[clientId].reset();
+        return true;
+    }
+
     void unregisterClient(uint16_t clientId)
     {
         if (clientId < MAX_CLIENTS_SIZE) {

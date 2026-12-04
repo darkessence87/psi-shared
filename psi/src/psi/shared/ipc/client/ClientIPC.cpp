@@ -1,4 +1,5 @@
 #include "psi/shared/ipc/client/IClientIPC.hpp"
+#include "psi/shared/os_lease.h"
 #include "psi/shared/os_signal.h"
 
 namespace psi::ipc::client {
@@ -48,6 +49,36 @@ IClientIPC::~IClientIPC()
         m_evMemory->read()->unregisterClient(m_evClientId.value());
         m_evMemory->unlock();
     }
+    m_evLease.reset();
+}
+
+std::optional<uint16_t> IClientIPC::registerEventSlot()
+{
+    constexpr uint16_t SLOTS = IPCConfig::User_EventSpace::CLIENTS_SIZE;
+
+    std::optional<uint16_t> slot;
+    m_evMemory->lock();
+    auto *space = m_evMemory->read();
+    for (uint16_t i = 0; i < SLOTS && !slot.has_value(); ++i) {
+        auto lease = ProcessLease::tryAcquire("psi.ipc." + m_serviceName + ".evslot." + std::to_string(i));
+        if (!lease) {
+            continue; // a live client owns it
+        }
+        if (space->isClientRegistered(i)) {
+            std::cerr << "[IClientIPC] event slot " << i << " of [" << m_serviceName
+                      << "] was left by a client that is gone; taking it over" << std::endl;
+        }
+        space->takeClientSlot(i);
+        m_evLease = std::move(lease);
+        slot = i;
+    }
+    m_evMemory->unlock();
+
+    if (!slot.has_value()) {
+        std::cerr << "[IClientIPC] no free event slot in [" << m_serviceName << "]: all " << SLOTS
+                  << " are used by live clients; events are not delivered to this client" << std::endl;
+    }
+    return slot;
 }
 
 bool IClientIPC::connect()

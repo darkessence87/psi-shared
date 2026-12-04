@@ -166,6 +166,12 @@ private:
         }
     }
 
+    static bool hasExpectedSize(int fd)
+    {
+        struct stat st {};
+        return fstat(fd, &st) == 0 && st.st_size == static_cast<off_t>(MAX_OBJECT_SIZE);
+    }
+
     void releaseIfUnused()
     {
         std::lock_guard<Mutex> lock(m_mutex);
@@ -192,6 +198,18 @@ private:
         // open existing shared object
 #ifdef __linux__
         mapFile.id = shm_open(mapName, O_EXCL | O_RDWR, 0);
+        if (mapFile.id != -1 && !hasExpectedSize(mapFile.id)) {
+            // Left by a build with another layout of C (e.g. an older psi), or by a process that
+            // died between creating and sizing it. Mapping it would fault (SIGBUS) on the first
+            // access past its end; the processes still using it cannot talk to this one anyway.
+            // Runs under m_mutex, so nobody is creating or attaching to it right now.
+            close(mapFile.id);
+            mapFile.id = -1;
+            shm_unlink(mapName);
+            std::cerr << "[psi::shared] replaced shared memory object [" << mapName
+                      << "]: its size does not match this build's layout (" << sizeof(C)
+                      << " bytes; left by a different psi version or a crashed process)" << std::endl;
+        }
         if (mapFile.id != -1) {
             flock(mapFile.id, LOCK_SH | LOCK_NB); // attached (see releaseIfUnused())
             // load shared object into memory space
