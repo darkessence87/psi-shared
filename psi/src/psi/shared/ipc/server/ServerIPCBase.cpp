@@ -85,7 +85,7 @@ struct IServerIPCBase::Impl final {
         if (auto *existing = wake.load()) {
             return existing;
         }
-        signals.push_back(makeSignal(object_name::clientSignal(service, client)));
+        signals.push_back(makeSignal(object_name::clientSignal(key, client)));
         wake.store(signals.back().get());
         return signals.back().get();
     }
@@ -139,7 +139,7 @@ struct IServerIPCBase::Impl final {
         }
         state.lastProbeMs.store(now);
 
-        if (ProcessLease::isHeld(object_name::clientLease(service, client))) {
+        if (ProcessLease::isHeld(object_name::clientLease(key, client))) {
             return false;
         }
 
@@ -172,6 +172,7 @@ struct IServerIPCBase::Impl final {
             }
             state.kept.pop_front();
             --keptTotal;
+            ++resultsSent;
             written = true;
         }
 
@@ -195,6 +196,7 @@ struct IServerIPCBase::Impl final {
                 }
                 wake = flushKept(client);
                 if (!wake && isClientGone(client)) {
+                    resultsDropped += state.kept.size();
                     keptTotal -= state.kept.size();
                     state.kept.clear();
                 }
@@ -208,6 +210,8 @@ struct IServerIPCBase::Impl final {
     }
 
     const std::string service;
+    /// The service in this process's namespace: what the names of its system objects are made of.
+    std::string key;
 
     /// Held while this server owns its slot; the system drops it when the process ends.
     std::shared_ptr<ProcessLease> lease;
@@ -227,10 +231,16 @@ struct IServerIPCBase::Impl final {
     /// Events may be raised from several threads; a ring takes one writer at a time.
     std::mutex eventMtx;
     std::atomic<uint64_t> droppedEvents = 0;
+    std::atomic<uint64_t> sentEvents = 0;
+    std::atomic<uint64_t> callsServed = 0;
+    std::atomic<uint64_t> resultsSent = 0;
+    std::atomic<uint64_t> resultsDropped = 0;
     uint64_t unreportedDrops = 0;
     std::chrono::steady_clock::time_point lastDropReport;
 
     std::atomic<bool> isActive = false;
+    /// Guards starting and stopping the thread.
+    std::mutex runMtx;
     std::thread thread;
     std::atomic<int64_t> idleSpinUs = detail::DEFAULT_IDLE_SPIN.count();
 };
@@ -240,12 +250,14 @@ IServerIPCBase::IServerIPCBase(const std::string &serviceName, uint64_t configId
 {
     auto &impl = *m_impl;
 
-    if (!detail::isLibraryConfig(configId, "IServerIPCBase", serviceName)) {
+    if (!detail::isValidServiceName(serviceName, "IServerIPCBase")
+        || !detail::isLibraryConfig(configId, "IServerIPCBase", serviceName)) {
         return; // no slot: the server does nothing
     }
+    impl.key = detail::serviceKey(serviceName);
 
     for (uint16_t slot = 0; slot < MAX_SERVERS && !impl.lease; ++slot) {
-        impl.lease = ProcessLease::tryAcquire(object_name::serverLease(serviceName, slot));
+        impl.lease = ProcessLease::tryAcquire(object_name::serverLease(impl.key, slot));
         if (impl.lease) {
             impl.slot = slot;
         }
@@ -257,8 +269,8 @@ IServerIPCBase::IServerIPCBase(const std::string &serviceName, uint64_t configId
     }
 
     const uint16_t slot = impl.slot.value();
-    impl.segment = detail::openSegment(serviceName, slot);
-    impl.directory = slot == 0 ? impl.segment : detail::openSegment(serviceName, 0);
+    impl.segment = detail::openSegment(impl.key, slot);
+    impl.directory = slot == 0 ? impl.segment : detail::openSegment(impl.key, 0);
     if (!impl.segment.space || !impl.directory.space) {
         std::cerr << "[IServerIPCBase] could not open the shared memory of [" << serviceName << "]" << std::endl;
         impl.slot.reset();
@@ -266,15 +278,39 @@ IServerIPCBase::IServerIPCBase(const std::string &serviceName, uint64_t configId
         return;
     }
 
-    impl.signal = makeSignal(object_name::serverSignal(serviceName, slot));
+    impl.signal = makeSignal(object_name::serverSignal(impl.key, slot));
 
     // Whatever a previous server of this slot left in the rings stays: calls it did not read
-    // are executed now.
+    // are executed once run() is called. Until then the slot is taken but not available.
     sharedAtomic(impl.segment.space->serverSleeping).store(0);
-    sharedAtomic(impl.segment.space->serverAvailable).store(1);
+    sharedAtomic(impl.segment.space->serverAvailable).store(0);
     impl.announce();
 
     std::cout << "[IServerIPCBase] Serving [" << serviceName << "] in slot " << slot << std::endl;
+}
+
+void IServerIPCBase::stop()
+{
+    auto &impl = *m_impl;
+    if (!impl.slot.has_value()) {
+        return;
+    }
+
+    std::lock_guard<std::mutex> lock(impl.runMtx);
+    const bool wasActive = impl.isActive.exchange(false);
+    notifySignal(impl.signal.get()); // wake the server thread so it sees isActive at once
+    if (impl.thread.joinable()) {
+        impl.thread.join();
+    }
+    if (wasActive) {
+        sharedAtomic(impl.segment.space->serverAvailable).store(0);
+        impl.announce();
+    }
+}
+
+bool IServerIPCBase::isRunning() const
+{
+    return m_impl->isActive.load();
 }
 
 IServerIPCBase::~IServerIPCBase()
@@ -284,13 +320,7 @@ IServerIPCBase::~IServerIPCBase()
         return;
     }
 
-    impl.isActive = false;
-    notifySignal(impl.signal.get()); // wake the server thread so it sees isActive at once
-    if (impl.thread.joinable()) {
-        impl.thread.join();
-    }
-
-    sharedAtomic(impl.segment.space->serverAvailable).store(0);
+    stop();
     impl.lease.reset();
     impl.announce();
 
@@ -308,6 +338,39 @@ uint64_t IServerIPCBase::droppedEvents() const
     return m_impl->droppedEvents.load();
 }
 
+IServerIPCBase::Stats IServerIPCBase::stats() const
+{
+    auto &impl = *m_impl;
+    Stats result;
+    result.callsServed = impl.callsServed.load();
+    result.resultsSent = impl.resultsSent.load();
+    result.resultsDropped = impl.resultsDropped.load();
+    result.resultsWaiting = impl.keptTotal.load();
+    result.eventsSent = impl.sentEvents.load();
+    result.eventsDropped = impl.droppedEvents.load();
+    result.callQueueBytes = Impl::Space::CALL_RING_SZ;
+    if (!impl.slot.has_value()) {
+        return result;
+    }
+
+    // The clients of this server: a client is in the mask of every slot it is attached to.
+    const uint64_t clients = sharedAtomic(impl.segment.space->clientMask).load();
+    for (uint16_t client = 0; client < Impl::CHANNELS; ++client) {
+        const uint32_t waiting = impl.channel(client).calls.used();
+        result.callBytesWaiting += waiting;
+        result.fullestCallQueueBytes = std::max(result.fullestCallQueueBytes, waiting);
+        if ((clients & (uint64_t(1) << client)) && ProcessLease::isHeld(object_name::clientLease(impl.key, client))) {
+            ++result.liveClients;
+        }
+    }
+    return result;
+}
+
+void IServerIPCBase::countCalls(uint64_t calls)
+{
+    m_impl->callsServed.fetch_add(calls, std::memory_order_relaxed);
+}
+
 void IServerIPCBase::setIdleSpin(std::chrono::microseconds spin)
 {
     m_impl->idleSpinUs.store(std::max<int64_t>(0, spin.count()));
@@ -316,13 +379,22 @@ void IServerIPCBase::setIdleSpin(std::chrono::microseconds spin)
 void IServerIPCBase::run(std::chrono::microseconds pollInterval)
 {
     auto &impl = *m_impl;
-    if (!impl.slot.has_value() || impl.isActive.exchange(true)) {
+    if (!impl.slot.has_value()) {
+        return;
+    }
+
+    std::lock_guard<std::mutex> lock(impl.runMtx);
+    if (impl.isActive.exchange(true)) {
         return;
     }
 
     const auto timeout = std::max(std::chrono::milliseconds(1),
                                   std::chrono::duration_cast<std::chrono::milliseconds>(pollInterval));
     impl.thread = std::thread([this, timeout]() { serve(timeout); });
+
+    // Only now calls are answered: clients send this slot its share from here on.
+    sharedAtomic(impl.segment.space->serverAvailable).store(1);
+    impl.announce();
 }
 
 void IServerIPCBase::serve(std::chrono::milliseconds timeout)
@@ -339,15 +411,14 @@ void IServerIPCBase::serve(std::chrono::milliseconds timeout)
         bool worked = false;
 
         // Everything each client has written so far, client by client: the size of a client's
-        // ring bounds how long the others wait for their turn.
-        const uint64_t clients = sharedAtomic(space->clientMask).load();
+        // ring bounds how long the others wait for their turn. Every channel is looked at, not
+        // only those of the clients present: a client may be gone (destroyed or killed) with
+        // calls still in its ring, and those are executed now, not when the channel gets a
+        // new owner.
         for (uint16_t client = 0; client < Impl::CHANNELS; ++client) {
-            if (!(clients & (uint64_t(1) << client))) {
-                continue;
-            }
             if (const uint32_t sz = space->channels[client].calls.readAll(buffer.data())) {
                 worked = true;
-                onReadCallMemory(buffer.data(), sz);
+                onReadCallMemory(client, buffer.data(), sz);
             }
         }
 
@@ -377,11 +448,8 @@ void IServerIPCBase::serve(std::chrono::milliseconds timeout)
         sharedAtomic(space->serverSleeping).store(1);
 
         bool idle = true;
-        const uint64_t clientsNow = sharedAtomic(space->clientMask).load();
         for (uint16_t client = 0; client < Impl::CHANNELS && idle; ++client) {
-            if (clientsNow & (uint64_t(1) << client)) {
-                idle = space->channels[client].calls.empty();
-            }
+            idle = space->channels[client].calls.empty();
         }
         if (idle && impl.isActive) {
             const auto asleep = std::chrono::steady_clock::now();
@@ -397,7 +465,7 @@ void IServerIPCBase::onCallback(uint16_t clientId,
                                 uint64_t callId,
                                 std::optional<uint16_t> cbIndex,
                                 const uint8_t *cbData,
-                                uint16_t cbLen)
+                                uint32_t cbLen)
 {
     auto &impl = *m_impl;
     if (!impl.slot.has_value() || !cbIndex.has_value() || clientId >= Impl::CHANNELS) {
@@ -416,11 +484,13 @@ void IServerIPCBase::onCallback(uint16_t clientId,
         // Kept results go first, so results reach the client in the order they were given.
         if (!state.kept.empty() || !impl.channel(clientId).results.write(head, RESULT_HEAD_SZ, cbData, cbLen)) {
             if (impl.isClientGone(clientId)) {
+                impl.resultsDropped += state.kept.size() + 1;
                 impl.keptTotal -= state.kept.size();
                 state.kept.clear();
                 return;
             }
             if (state.kept.size() >= MAX_KEPT_RESULTS) {
+                ++impl.resultsDropped;
                 std::cerr << "[IServerIPCBase] result dropped, the client does not read its results: clientId: "
                           << clientId << ", callId: " << callId << std::endl;
                 return;
@@ -437,6 +507,8 @@ void IServerIPCBase::onCallback(uint16_t clientId,
 #pragma clang diagnostic pop
             ++impl.keptTotal;
             impl.flushKept(clientId);
+        } else {
+            ++impl.resultsSent;
         }
     }
 
@@ -449,7 +521,7 @@ void IServerIPCBase::reportEventTooBig(uint16_t eventId, size_t sz) const
               << " bytes, the limit is " << IPCConfig::User_EventSpace::EVENT_SZ << " bytes" << std::endl;
 }
 
-bool IServerIPCBase::pushEvent(uint16_t eventId, const uint8_t *data, uint16_t sz)
+bool IServerIPCBase::pushEvent(uint16_t eventId, const uint8_t *data, uint32_t sz)
 {
     auto &impl = *m_impl;
     if (!impl.slot.has_value()) {
@@ -474,6 +546,7 @@ bool IServerIPCBase::pushEvent(uint16_t eventId, const uint8_t *data, uint16_t s
         }
 
         if (ch.events.write(head, EVENT_HEAD_SZ, data, sz)) {
+            impl.sentEvents.fetch_add(1, std::memory_order_relaxed);
             impl.wakeClient(client);
             continue;
         }
@@ -483,6 +556,8 @@ bool IServerIPCBase::pushEvent(uint16_t eventId, const uint8_t *data, uint16_t s
             continue;
         }
         sharedAtomic(ch.droppedEvents).fetch_add(1);
+        // The client learns of it from the counter: its reader looks at it before it sleeps.
+        impl.wakeClient(client);
         ++impl.droppedEvents;
         ++impl.unreportedDrops;
         const auto now = std::chrono::steady_clock::now();

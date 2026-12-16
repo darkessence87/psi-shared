@@ -21,7 +21,9 @@ public:
     /// @return the lease, or nullptr if a live process (this one included) holds it.
     static std::shared_ptr<ProcessLease> tryAcquire(const std::string &name);
 
-    /// @return true if a live process (this one included) holds the lease. Takes nothing itself.
+    /// @return false only if it is certain that no live process holds the lease; true if a live
+    ///         process (this one included) holds it, and also if that could not be found out.
+    ///         Takes nothing itself.
     static bool isHeld(const std::string &name);
 
     ~ProcessLease();

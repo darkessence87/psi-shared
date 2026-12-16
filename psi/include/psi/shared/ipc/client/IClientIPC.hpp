@@ -48,8 +48,22 @@ public:
 
     virtual ~IClientIPC();
 
-    /// @return false if the service has no free channel (all are used by live clients).
+    /**
+     * @brief Start the reader thread: results and events are taken from now on.
+     *
+     * A call with a callback or a returned value needs a connected client: made on a client that
+     * is not connected it fails at once (TransportFailure). Calls without a result can be made
+     * at any time.
+     *
+     * @return false if the service has no free channel (all are used by live clients).
+     */
     bool connect();
+    /**
+     * @brief Stop the reader thread; calls that wait for a result fail (TransportFailure).
+     *
+     * Not to be called from a callback of this client that runs on its reader thread (a
+     * result, a timeout, an event or the availability attribute of a client without a loop).
+     */
     void disconnect();
 
     /// true while at least one server of the service is running.
@@ -66,6 +80,93 @@ public:
      * at a time). An idle client sleeps in either case.
      */
     void setIdleSpin(std::chrono::microseconds spin);
+
+    /**
+     * @brief How long the client stays awake for the result of a call it has just sent.
+     *
+     * After a pause everything sleeps: the server thread, the client's reader thread and, in a call
+     * that returns a value, the calling thread. Woken one after another they cost three wake-ups
+     * of the system per call. So a call with a result wakes the reader at once, while the server is
+     * still waking up, and the reader (and the caller of a call that returns a value) looks for
+     * the result for up to @p spin before it sleeps: one wake-up, the server's, is left.
+     *
+     * Default: 200 microseconds. The price is a busy core for the time until the result comes, at
+     * most @p spin per call; a client that makes no calls sleeps as before. 0 = off.
+     */
+    void setResultSpin(std::chrono::microseconds spin);
+
+    /// What callServer() calls that could not be sent at once did (see setCallBacklogLimit()).
+    struct CallBacklog final {
+        /// Calls waiting in the client now, and the bytes of their arguments.
+        size_t waiting = 0;
+        size_t waitingBytes = 0;
+        /// The most that waited at the same time since the client was created.
+        size_t peakWaiting = 0;
+        size_t peakBytes = 0;
+        /// Calls that had to wait since the client was created.
+        uint64_t delayed = 0;
+    };
+
+    /**
+     * @brief How many calls may wait in the client when they cannot be sent at once.
+     *
+     * A call cannot be sent at once when the server has not read the client's earlier calls yet
+     * (the call queue is full) or when too many calls of this client wait for their result
+     * (IPCConfig::User_CallbackSpace::QUEUE_SIZE). Such a call is kept in the client and sent as
+     * soon as there is room, after the calls that waited before it: the order of the calls of a
+     * client stays the order in which they were made. The time limit of a call counts from the
+     * moment it was made, so a call that waits too long fails with IPCError::Timeout like any other.
+     *
+     * Only above the limit a call fails at once ("Not enough space for callback processing",
+     * "Call queue is full"). Default: 100 000 calls and 64 MB. 0 for either = no call waits.
+     * Calls wait only in a connected client (its reader thread sends them).
+     */
+    void setCallBacklogLimit(size_t calls, size_t bytes);
+    CallBacklog callBacklog() const;
+    /// Calls that could not be sent at once and had to wait in the client (a sign of overload).
+    uint64_t delayedCalls() const;
+
+    /**
+     * @brief Be told when events did not reach this client.
+     *
+     * A server never waits for a client: an event that does not fit into the client's events
+     * queue (the client reads too slowly) is not delivered to it. @p handler is then called with
+     * the number of events lost since the last time it was called, after the events that did
+     * arrive before them. A client that mirrors the server's state asks for the state again.
+     *
+     * The number counts the events the client has a listener for; the lost events themselves
+     * are not told apart. The handler runs where the listeners of events run (the client's loop,
+     * or its reader thread). Events lost before the handler was set are reported to it too.
+     * An empty function removes the handler.
+     */
+    void setDroppedEventsHandler(std::function<void(uint64_t dropped)> handler);
+    /// Events that did not reach this client since it was created.
+    uint64_t droppedEvents() const;
+
+    /// What the client did since it was created, and what waits now.
+    struct Stats final {
+        /// Calls made and taken (sent, or kept in the client to be sent), and calls refused.
+        uint64_t calls = 0;
+        uint64_t callsRefused = 0;
+        /// Results received (errors answered by a server included), and calls that ended with a timeout.
+        uint64_t results = 0;
+        uint64_t timeouts = 0;
+        /// Calls that wait for their result now (those that wait in the client to be sent included).
+        size_t waitingForResult = 0;
+        /// Calls that wait in the client to be sent (see setCallBacklogLimit()).
+        CallBacklog backlog;
+        /// Events received, and events lost because the client did not read fast enough.
+        uint64_t events = 0;
+        uint64_t eventsDropped = 0;
+        /// Servers of the service that run now.
+        uint16_t liveServers = 0;
+        /// Bytes of this client's calls that the servers have not read yet (the fullest of its call
+        /// queues, one per server), and what one such queue holds.
+        uint32_t callQueueBytesUsed = 0;
+        uint32_t callQueueBytes = 0;
+    };
+    /// Everything in one call, for a metrics endpoint. May be called from any thread.
+    Stats stats() const;
 
     template <typename... A>
     void INVOKE_SERVER_FN(uint16_t methodId, A &&...args)
@@ -90,7 +191,7 @@ protected:
 
         // case 1: no args, no callback = empty call
         if constexpr (N == 0) {
-            if (!pushCall(std::tuple<> {}, args.methodId, callId)) {
+            if (isRefused(pushCall(std::tuple<> {}, args.methodId, callId, false, false))) {
                 reportNotSent(args.methodId, callId);
             }
         } else {
@@ -104,7 +205,7 @@ protected:
                     std::cerr << tooBigMessage(args.methodId, callId, args_sz) << std::endl;
                     return;
                 }
-                if (!pushCall(args.args, args.methodId, callId)) {
+                if (isRefused(pushCall(args.args, args.methodId, callId, false, false))) {
                     reportNotSent(args.methodId, callId);
                 }
             } else {
@@ -113,13 +214,14 @@ protected:
 
                 // case 3: no args, callback
                 if constexpr (N == 1) {
-                    if (!pushCb(args.methodId, callId, CallbackT(cb), timeout)) {
-                        cb.fail(IPCError::TransportFailure, reportNoCallbackSpace(callId));
+                    const auto reserved = pushCb(args.methodId, callId, CallbackT(cb), timeout);
+                    if (!reserved.has_value()) {
+                        cb.fail(IPCError::TransportFailure, reportNotConnected(args.methodId, callId));
                         return;
                     }
-                    if (!pushCall(std::tuple<> {}, args.methodId, callId)) {
-                        cancelPending(callId);
-                        cb.fail(IPCError::TransportFailure, reportNotSent(args.methodId, callId));
+                    const auto sent = pushCall(std::tuple<> {}, args.methodId, callId, true, reserved.value());
+                    if (isRefused(sent) && cancelPending(callId)) {
+                        cb.fail(IPCError::TransportFailure, reportRefused(sent, args.methodId, callId));
                     }
                 } else {
                     // case 4: args, callback
@@ -133,13 +235,14 @@ protected:
                         return;
                     }
 
-                    if (!pushCb(args.methodId, callId, CallbackT(cb), timeout)) {
-                        cb.fail(IPCError::TransportFailure, reportNoCallbackSpace(callId));
+                    const auto reserved = pushCb(args.methodId, callId, CallbackT(cb), timeout);
+                    if (!reserved.has_value()) {
+                        cb.fail(IPCError::TransportFailure, reportNotConnected(args.methodId, callId));
                         return;
                     }
-                    if (!pushCall(argsWithoutCb, args.methodId, callId)) {
-                        cancelPending(callId);
-                        cb.fail(IPCError::TransportFailure, reportNotSent(args.methodId, callId));
+                    const auto sent = pushCall(argsWithoutCb, args.methodId, callId, true, reserved.value());
+                    if (isRefused(sent) && cancelPending(callId)) {
+                        cb.fail(IPCError::TransportFailure, reportRefused(sent, args.methodId, callId));
                     }
                 }
             }
@@ -149,20 +252,27 @@ protected:
     template <typename R, typename... A>
     R callServerWithReturn(CallStruct<A...> args)
     {
-        auto promise = std::make_shared<std::promise<R>>();
-        auto future = promise->get_future();
+        struct Waiter final {
+            std::promise<R> promise;
+            /// Set once the promise has its value: the caller looks at it before it sleeps on the future.
+            std::atomic<bool> ready = false;
+        };
+        auto waiter = std::make_shared<Waiter>();
+        auto future = waiter->promise.get_future();
 
-        auto resultCb = [promise](uint16_t error_code, std::string error_msg, R result) {
+        auto resultCb = [waiter](uint16_t error_code, std::string error_msg, R result) {
             if (error_code != 0) {
-                promise->set_exception(std::make_exception_ptr(std::runtime_error(std::move(error_msg))));
-                return;
+                waiter->promise.set_exception(std::make_exception_ptr(std::runtime_error(std::move(error_msg))));
+            } else {
+                waiter->promise.set_value(std::move(result));
             }
-            promise->set_value(std::move(result));
+            waiter->ready.store(true, std::memory_order_release);
         };
 
         using ReturnFn = ipc::IPCCallback<R>;
         auto fullArgs = std::tuple_cat(std::move(args.args), std::make_tuple(ReturnFn(std::move(resultCb))));
         callServer(CallStruct<A..., ReturnFn>(args.methodId, std::move(fullArgs)));
+        awaitResult(waiter->ready);
 
         return future.get();
     }
@@ -180,23 +290,18 @@ protected:
 
         auto event_info = std::make_shared<EventInfo>();
         event_info->event_id = event_id;
-        event_info->event_fn = [onNotify](const uint8_t *data, uint16_t) {
-            if constexpr (sizeof...(Args) == 0) {
-                onNotify();
+        event_info->event_fn = [onNotify, event_id](const uint8_t *data, uint32_t size) {
+            auto argsTuple = exportFunctionArgTypes(onNotify);
+            deserializer::Reader reader(data, size);
+            deserializer::readTuple(argsTuple, reader);
+            if (!reader.finished()) {
+                std::cerr << "[IClientIPC] event " << event_id << " is ignored: its " << size
+                          << " bytes are not what the listener takes (the client and the server do not agree "
+                             "about the event)"
+                          << std::endl;
                 return;
-            } else {
-                auto argsTuple = exportFunctionArgTypes(onNotify);
-
-                uint16_t offset = 0;
-                fnPerTuple(
-                    [&](auto &arg) -> int {
-                        deserializer::deserializeTuple(arg, data, offset);
-                        return 1;
-                    },
-                    argsTuple);
-
-                std::apply(onNotify, argsTuple);
             }
+            std::apply(onNotify, argsTuple);
         };
 
         std::unique_lock<std::mutex> lock(m_evListeners->mtx);
@@ -217,27 +322,48 @@ private:
     struct PendingCall final {
         uint16_t methodId = 0;
         int timeoutMs = 0;
+        /// Counts from the moment the call was made, also while it waits in the client.
         std::chrono::steady_clock::time_point deadline;
+        /// Handed to a server (and so one of the calls of this client that wait for a result).
+        bool sent = false;
         /// The result arrived (it may still carry an error from the server).
-        std::function<void(uint8_t *)> onData;
+        std::function<void(const uint8_t *, uint32_t)> onData;
         /// No result: the call timed out or the client disconnected.
         std::function<void(uint16_t, const std::string &)> onFail;
     };
 
-    /// Serializes the call and hands it to a server.
-    /// @return false if it could not be queued (the server does not keep up, or no channel).
-    template <typename... T>
-    bool pushCall(const std::tuple<T...> &call_args, uint16_t methodId, uint64_t callId)
+    enum class SendResult : uint8_t
     {
-        uint8_t serialized[MAX_CALL_SZ]; // only the bytes written below are sent
+        Sent,
+        /// Kept in the client; it is sent when there is room.
+        Queued,
+        /// Refused: too many calls wait for their result and too many wait in the client.
+        NoCallbackSpace,
+        /// Refused: the server does not keep up and too many calls wait in the client, or no channel.
+        QueueFull
+    };
+    static bool isRefused(SendResult result)
+    {
+        return result == SendResult::NoCallbackSpace || result == SendResult::QueueFull;
+    }
+
+    /// Serializes the call and hands it to a server, or keeps it until that is possible.
+    /// @param reserved what pushCb() returned for this call.
+    template <typename... T>
+    SendResult pushCall(const std::tuple<T...> &call_args, uint16_t methodId, uint64_t callId, bool hasCallback,
+                        bool reserved)
+    {
+        const size_t argsSz =
+            std::apply([](const auto &...arg) { return (size_t(0) + ... + serializer::serializedSize(arg)); }, call_args);
+        detail::Scratch serialized(IPCCallT<MAX_CALL_SZ>::RECORD_HEAD_SZ + argsSz);
         IPCCallT<MAX_CALL_SZ> callInfo {callId, methodId, m_clientId, m_generation, 0u};
         uint32_t sz = 0;
         if constexpr (sizeof...(T) == 0) {
-            sz = callInfo.serialize(serialized);
+            sz = callInfo.serialize(serialized.data());
         } else {
-            sz = callInfo.serialize_with_args(serialized, call_args);
+            sz = callInfo.serialize_with_args(serialized.data(), call_args);
         }
-        return sendCall(serialized, sz);
+        return submitCall(serialized.data(), sz, callId, hasCallback, reserved);
     }
 
     /// @return false if the serialized arguments do not fit into one call; @p args_sz is their size.
@@ -256,9 +382,11 @@ private:
     }
 
     /// Registers the callback of call @p callId.
-    /// @return false if too many calls of this client already wait for their result.
+    /// @return true if the call may be sent at once: it was counted as one that waits for a result;
+    ///         nullopt if the client is not connected: nobody would take the result or end the
+    ///         call when its time is up, so it is not registered.
     template <typename CallbackT>
-    bool pushCb(uint16_t methodId, uint64_t callId, CallbackT &&cb, int timeout)
+    std::optional<bool> pushCb(uint16_t methodId, uint64_t callId, CallbackT &&cb, int timeout)
         requires is_ipc_callback_v<std::decay_t<CallbackT>>
     {
         using CallbackType = std::decay_t<CallbackT>;
@@ -269,11 +397,15 @@ private:
         call.deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout);
         // Neither function refers to the client: they may run on the loop after it is gone.
         call.onFail = [cb_ = cb](uint16_t error_code, const std::string &error_msg) { cb_.fail(error_code, error_msg); };
-        call.onData = [cb_ = std::move(cb)](uint8_t *data) {
+        call.onData = [cb_ = std::move(cb)](const uint8_t *data, uint32_t size) {
             uint16_t error_code = 0;
             std::string error_msg;
             typename CallbackType::ArgsTuple args;
-            CallbackType::deserialize(data, error_code, error_msg, args);
+            if (!CallbackType::deserialize(data, size, error_code, error_msg, args)) {
+                cb_.fail(IPCError::InvalidPayload,
+                         "The result could not be read: the client and the server do not agree about the method");
+                return;
+            }
 
             if (error_code != IPCError::None) {
                 cb_.fail(error_code, error_msg);
@@ -286,14 +418,30 @@ private:
         return addPending(callId, std::move(call));
     }
 
+    /// Sends the call, or keeps it in the client if that is not possible now.
+    SendResult submitCall(const uint8_t *call, uint32_t sz, uint64_t callId, bool hasCallback, bool reserved);
+    SendResult routeCall(const uint8_t *call, uint32_t sz, uint64_t callId, bool hasCallback, bool reserved);
+    /// Counts the call as one that waits for a result and writes it to a server's ring.
+    /// @return false if there is no room for it now; true also if nobody waits for it any more.
+    bool trySend(const uint8_t *call, uint32_t sz, uint64_t callId, bool hasCallback);
+    /// Sends the calls kept in the client, oldest first, while there is room. Call with backlogMtx held.
+    void flushBacklog();
     bool sendCall(const uint8_t *call, uint32_t sz);
-    bool addPending(uint64_t callId, PendingCall &&call);
+    /// A call with a result was sent: the reader thread stays awake for it (see setResultSpin()).
+    void expectResult();
+    /// Looks at @p ready for as long as setResultSpin() says, so the caller need not be woken.
+    void awaitResult(const std::atomic<bool> &ready) const;
+    /// @return see pushCb().
+    std::optional<bool> addPending(uint64_t callId, PendingCall &&call);
     /// Withdraws a callback registered by pushCb() whose call could not be sent.
-    void cancelPending(uint64_t callId);
+    /// @return false if it is gone already (it was failed elsewhere).
+    bool cancelPending(uint64_t callId);
+    std::string reportRefused(SendResult result, uint16_t methodId, uint64_t callId) const;
 
     /// Each logs why a call was not made and returns the message.
     std::string reportNotSent(uint16_t methodId, uint64_t callId) const;
     std::string reportNoCallbackSpace(uint64_t callId) const;
+    std::string reportNotConnected(uint16_t methodId, uint64_t callId) const;
     std::string tooBigMessage(uint16_t methodId, uint64_t callId, size_t argsSz) const;
 
     /// Tells the servers which events this client listens to. Call with m_evListeners->mtx held.
@@ -307,6 +455,8 @@ private:
     void readData();
     void takeResults(uint8_t *data, uint32_t sz);
     void takeEvents(const uint8_t *data, uint32_t sz);
+    /// Counts @p lost events and passes what is not reported yet to the handler, if there is one.
+    void reportDroppedEvents(uint64_t lost);
     /// Fails the calls whose time is up. @return how long the reader may sleep now.
     std::chrono::milliseconds failTimedOutCalls();
     /// Fails every call still waiting for its result (the client is disconnecting).
@@ -328,12 +478,12 @@ private:
     std::atomic<uint64_t> m_callId = 0;
     const std::string m_serviceName;
 
-    static constexpr uint16_t MAX_CALL_SZ = IPCConfig::User_CallSpace::CALL_SZ;
+    static constexpr uint32_t MAX_CALL_SZ = IPCConfig::User_CallSpace::CALL_SZ;
 
     IsServerAvailableAttribute m_isServerAvailableAttribute;
 
     struct EventInfo final {
-        using EventFn = std::function<void(const uint8_t *, uint16_t)>;
+        using EventFn = std::function<void(const uint8_t *, uint32_t)>;
         uint64_t listener_id = 0;
         uint16_t event_id = 0;
         EventFn event_fn;

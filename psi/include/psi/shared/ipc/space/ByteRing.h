@@ -92,7 +92,9 @@ public:
         }
 #pragma clang diagnostic pop
 
-        sharedAtomic(m_head).store(tail, std::memory_order_release);
+        // Sequentially consistent: the reader then looks at the writer's "waiting for room" flag, and
+        // the writer sets that flag before it tries to write once more. One of them sees the other.
+        sharedAtomic(m_head).store(tail);
         return sz;
     }
 
@@ -105,6 +107,13 @@ public:
     bool empty() noexcept
     {
         return sharedAtomic(m_tail).load() == sharedAtomic(m_head).load();
+    }
+
+    /// @return bytes written and not read yet (a moment's value: both sides keep working).
+    uint32_t used() noexcept
+    {
+        const uint64_t used = sharedAtomic(m_tail).load() - sharedAtomic(m_head).load();
+        return used > CAPACITY ? CAPACITY : static_cast<uint32_t>(used);
     }
 
 private:

@@ -194,12 +194,20 @@ TEST(IPCClientServer_Tests, server_available_when_running)
     TestServer server;
     TestClient client;
 
+    // A server that was only created does not answer calls yet.
+    EXPECT_FALSE(client.isServerAvailableAttribute().value());
+
+    server.run();
+    for (int i = 0; i < 2000 && !client.isServerAvailableAttribute().value(); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
     ASSERT_TRUE(client.isServerAvailableAttribute().value());
 }
 
 TEST(IPCClientServer_Tests, server_unavailable_detected_after_destruction)
 {
     auto server = std::make_unique<TestServer>();
+    server->run();
     TestClient client;
 
     ASSERT_TRUE(client.isServerAvailableAttribute().value());
@@ -407,6 +415,11 @@ namespace {
 class SlowServer : public TestServer
 {
 public:
+    ~SlowServer() override
+    {
+        stop(); // before the members the handlers use are destroyed
+    }
+
     explicit SlowServer(std::chrono::milliseconds delay)
         : m_delay(delay)
     {
@@ -524,6 +537,7 @@ public:
 TEST(IPCClientServer_Tests, call_with_full_queue_fails_at_once)
 {
     LonelyClient client;
+    client.setCallBacklogLimit(0, 0); // no call waits in the client
     client.connect();
 
     // Nobody reads the queue: fill it (64 KB by default). The calls that no longer fit are only logged.
@@ -560,6 +574,7 @@ TEST(IPCClientServer_Tests, call_with_full_queue_fails_at_once)
 TEST(IPCClientServer_Tests, call_fails_when_no_callback_slot_is_free)
 {
     LonelyClient client;
+    client.setCallBacklogLimit(0, 0); // no call waits in the client
     client.connect();
 
     // As many calls waiting for their result as a client may have, none of them ever answered.
@@ -614,6 +629,11 @@ namespace {
 class RejectingServer : public TestServer
 {
 public:
+    ~RejectingServer() override
+    {
+        stop(); // before the members the handlers use are destroyed
+    }
+
     void call_NoArgs_VoidCb(VoidCb cb) override
     {
         cb.fail(psi::ipc::IPCError::InvalidPayload, "rejected by the server");
@@ -648,14 +668,14 @@ TEST(IPCClientServer_Tests, server_error_and_message_reach_the_client)
     EXPECT_EQ(message, std::string("rejected by the server"));
 }
 
-TEST(IPCClientServer_Tests, unknown_method_is_not_answered)
+TEST(IPCClientServer_Tests, unknown_method_is_answered_with_an_error)
 {
     TestServer server;
     TestClient client;
     server.run();
     client.connect();
 
-    // CMD_B is not in the server's map: the server logs it, the client's call times out.
+    // CMD_B is not in the server's map: the server logs it and fails the call at once.
     std::mutex mtx;
     std::condition_variable cv;
     int calls = 0;
@@ -672,7 +692,7 @@ TEST(IPCClientServer_Tests, unknown_method_is_not_answered)
     std::unique_lock<std::mutex> lock(mtx);
     cv.wait_for(lock, std::chrono::seconds(3), [&] { return calls > 0; });
     EXPECT_EQ(calls, 1);
-    EXPECT_EQ(error, uint16_t(psi::ipc::IPCError::Timeout));
+    EXPECT_EQ(error, uint16_t(psi::ipc::IPCError::InvalidPayload));
 }
 
 TEST(IPCClientServer_Tests, call_with_return_throws_on_failure)
@@ -706,6 +726,7 @@ TEST(IPCClientServer_Tests, call_with_return_throws_on_failure)
 
     // It always waits up to 10 s for an answer, so fail it at once with a full queue instead.
     ReturnClient client;
+    client.setCallBacklogLimit(0, 0); // no call waits in the client
     client.connect();
     bool thrown = false;
     client.fill_queue();

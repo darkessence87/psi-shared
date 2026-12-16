@@ -19,6 +19,8 @@
 //                                                subscriber takes them (none is lost)
 //   <exe> rss    <service>                       memory in use by this client and by the server
 //   <exe> report <service>                       rss, lat and evstr for 400 B, 8 KB and 32 KB
+//   <exe> burst  <service> <N>                   <N> calls with a callback made at once: the ones
+//                                                that cannot be sent wait in the client
 
 //
 // run.sh runs the whole set against one executable.
@@ -153,6 +155,7 @@ public:
         , evStr(*this)
     {
     }
+    ~BenchServer() override { stop(); }
     BenchServer &server() override { return *this; }
     server::FnServiceMap<BenchServer> generateFnMap() override
     {
@@ -410,6 +413,10 @@ int main(int argc, char **argv)
 
     BenchClient c(svc);
     applyIdleSpin(c);
+#pragma warning(suppress : 4996)
+    if (const char *value = std::getenv("PSI_BENCH_RESULT_SPIN_US")) {
+        c.setResultSpin(std::chrono::microseconds(std::atoll(value))); // see setResultSpin(); 0 = off
+    }
     if (!c.connect()) {
         std::printf("connect failed\n");
         return 2;
@@ -485,6 +492,36 @@ int main(int argc, char **argv)
             runStringEvents(c, 50000, bytes);
         }
         printBothRss(c, "after");
+    } else if (mode == "burst") {
+        const long long n = arg(3, 10000);
+        std::atomic<long long> done {0};
+        std::atomic<long long> errors {0};
+        const Rss before = processRss();
+        const auto t0 = Clock::now();
+        for (long long i = 0; i < n; ++i) {
+            c.echo(uint32_t(i), U32Cb([&](uint16_t e, std::string, uint32_t) {
+                if (e) {
+                    ++errors;
+                }
+                ++done;
+            }));
+        }
+        const double fired = secSince(t0);
+        const auto waiting = c.callBacklog();
+        const Rss atPeak = processRss();
+        while (done.load() < n) {
+            std::this_thread::yield();
+        }
+        const double s = secSince(t0);
+        const auto backlog = c.callBacklog();
+        std::printf("burst n=%lld: made in %.1f ms, all answered in %.1f ms (%.0f calls/s), errors=%lld\n", n, fired * 1e3,
+                    s * 1e3, double(n) / s, errors.load());
+        std::printf("burst waiting in the client right after the calls were made: %zu calls, %.1f KB of arguments; "
+                    "most: %zu calls, %.1f KB; had to wait: %llu\n",
+                    waiting.waiting, double(waiting.waitingBytes) / 1024.0, backlog.peakWaiting,
+                    double(backlog.peakBytes) / 1024.0, static_cast<unsigned long long>(backlog.delayed));
+        std::printf("burst client memory: before %.1f MB, with the calls waiting %.1f MB, after %.1f MB\n",
+                    before.totalKb / 1024.0, atPeak.totalKb / 1024.0, processRss().totalKb / 1024.0);
     } else if (mode == "oneway") {
         const long long n = arg(3, 1000000);
         const long long chunk = arg(4, 2000);

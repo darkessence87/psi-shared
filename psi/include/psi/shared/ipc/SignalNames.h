@@ -7,9 +7,10 @@
 namespace psi::ipc::object_name {
 
 /// Shared memory of server slot @p slot (the name given to the shared memory manager).
+/// A service name has no '#', so the segments of two services never share a name.
 inline std::string segment(const std::string &service, uint16_t slot)
 {
-    return slot == 0 ? service : service + ".s" + std::to_string(slot);
+    return slot == 0 ? service : service + "#" + std::to_string(slot);
 }
 
 /// Lease held by the server process of slot @p slot while it lives.

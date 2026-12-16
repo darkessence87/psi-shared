@@ -35,6 +35,11 @@ bool waitFor(Pred pred, int timeoutMs = 3000)
 class CountingServer : public TestServer
 {
 public:
+    ~CountingServer() override
+    {
+        stop(); // before the members the handlers use are destroyed
+    }
+
     explicit CountingServer(const std::string &service)
         : TestServer(nullptr, service)
     {
@@ -166,6 +171,8 @@ TEST(IPCScaling_Tests, service_is_available_while_any_server_runs)
     const std::string service = "ScalingAvailable";
     auto a = std::make_unique<CountingServer>(service);
     auto b = std::make_unique<CountingServer>(service);
+    a->run();
+    b->run();
 
     TestClient client(service); // not connected: availability is tracked anyway
     EXPECT_TRUE(client.isServerAvailableAttribute().value());
@@ -178,6 +185,7 @@ TEST(IPCScaling_Tests, service_is_available_while_any_server_runs)
     EXPECT_TRUE(waitFor([&] { return !client.isServerAvailableAttribute().value(); }));
 
     CountingServer c(service);
+    c.run();
     EXPECT_TRUE(waitFor([&] { return client.isServerAvailableAttribute().value(); }));
 }
 
@@ -285,6 +293,11 @@ namespace {
 class BigResultServer : public TestServer
 {
 public:
+    ~BigResultServer() override
+    {
+        stop(); // before the members the handlers use are destroyed
+    }
+
     explicit BigResultServer(const std::string &service)
         : TestServer(nullptr, service)
     {

@@ -7,14 +7,22 @@
 
 namespace psi::ipc {
 
-template <uint16_t SLOT_SZ = 512u>
+/**
+ * @brief One call as it travels: call id (8 bytes), method, client and callback field (2 each),
+ *        the size of the arguments (4) and the serialized arguments.
+ *
+ * @tparam SLOT_SZ the most a whole call may take.
+ */
+template <uint32_t SLOT_SZ = 512u>
 struct IPCCallT {
-    static constexpr uint16_t HEAD_SZ = 2 + 2 + 8 + 2;
-    static constexpr uint16_t MAX_ARGS_SZ = SLOT_SZ - HEAD_SZ - 2u;
+    static constexpr uint32_t HEAD_SZ = 2 + 2 + 8 + 2;
+    /// HEAD_SZ and the size of the arguments.
+    static constexpr uint32_t RECORD_HEAD_SZ = HEAD_SZ + sizeof(uint32_t);
+    static constexpr uint32_t MAX_ARGS_SZ = SLOT_SZ - RECORD_HEAD_SZ;
 
-    inline uint16_t serialize(uint8_t *buffer)
+    inline uint32_t serialize(uint8_t *buffer)
     {
-        uint16_t offset = 0;
+        uint32_t offset = 0;
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wunsafe-buffer-usage"
         offset += serializable::write(buffer + offset, m_call_id);
@@ -36,14 +44,14 @@ struct IPCCallT {
         offset += serializable::write(buffer + offset, m_method_id);
         offset += serializable::write(buffer + offset, m_client_id);
         offset += serializable::write(buffer + offset, m_cb_index);
-        uint16_t args_sz = 0;
+        uint32_t args_sz = 0;
         fnPerTuple(
             [&](const auto &arg) -> int {
                 serializer::serializeTuple(buffer + offset + sizeof(decltype(m_args_sz)), arg, args_sz);
                 return 1;
             },
             args);
-        m_args_sz = static_cast<uint16_t>(args_sz);
+        m_args_sz = args_sz;
         serializable::write(buffer + offset, m_args_sz);
         offset += sizeof(decltype(m_args_sz)) + args_sz;
 #pragma clang diagnostic pop
@@ -76,7 +84,7 @@ struct IPCCallT {
     uint16_t m_method_id = 0u;
     uint16_t m_client_id = 0u;
     uint16_t m_cb_index = 0u;
-    uint16_t m_args_sz = 0u;
+    uint32_t m_args_sz = 0u;
 };
 
 using IPCCall = IPCCallT<512u>;

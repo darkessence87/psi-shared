@@ -11,11 +11,11 @@ namespace psi::ipc {
 inline constexpr uint16_t MAX_SERVERS = 8;
 
 /// Size of the header in front of every call result in Channel::results:
-/// call id (8), generation of the calling client (2), payload size (2).
-inline constexpr uint32_t RESULT_HEAD_SZ = 12;
+/// call id (8), generation of the calling client (2), payload size (4).
+inline constexpr uint32_t RESULT_HEAD_SZ = 14;
 
-/// Size of the header in front of every event in Channel::events: event id (2), payload size (2).
-inline constexpr uint32_t EVENT_HEAD_SZ = 4;
+/// Size of the header in front of every event in Channel::events: event id (2), payload size (4).
+inline constexpr uint32_t EVENT_HEAD_SZ = 6;
 
 /**
  * @brief The shared memory of one server slot of a service: one channel per client.
@@ -40,7 +40,7 @@ inline constexpr uint32_t EVENT_HEAD_SZ = 4;
  * @tparam LAYOUT is part of the type name and with it of the segment name: change it when the
  *         layout changes without a change in size.
  */
-template <uint16_t CHANNELS, uint32_t CALL_BYTES, uint32_t RESULT_BYTES, uint32_t EVENT_BYTES, uint16_t LAYOUT = 1>
+template <uint16_t CHANNELS, uint32_t CALL_BYTES, uint32_t RESULT_BYTES, uint32_t EVENT_BYTES, uint16_t LAYOUT = 2>
 struct ChannelSpace final {
     static_assert(CHANNELS >= 1 && CHANNELS <= 64, "Clients are tracked in a 64-bit mask");
 

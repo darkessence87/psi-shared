@@ -1,6 +1,7 @@
 #include "psi/shared/os_lease.h"
 
 #ifdef __linux__
+#include <cerrno>
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -66,17 +67,21 @@ bool ProcessLease::isHeld(const std::string &name)
 #ifdef __linux__
     const int fd = shm_open(name.c_str(), O_RDWR, 0);
     if (fd == -1) {
-        return false;
+        // No such file: nobody ever took the lease. Any other failure (no free descriptor, no
+        // permission) tells nothing about the holder, and "not held" would be acted upon.
+        return errno != ENOENT;
     }
     auto lock = wholeFileLock();
-    const bool held = fcntl(fd, F_OFD_GETLK, &lock) == 0 && lock.l_type != F_UNLCK;
+    const bool held = fcntl(fd, F_OFD_GETLK, &lock) != 0 || lock.l_type != F_UNLCK;
     close(fd);
     return held;
 #elif _WIN32
-    // Opening never creates the object, so a test cannot get in the way of tryAcquire().
+    // Opening never creates the object. (For the moment the handle is open the object exists even
+    // if its owner has just ended: a tryAcquire() in that moment fails and is tried again later.)
     HANDLE handle = OpenMutexA(SYNCHRONIZE, FALSE, name.c_str());
     if (handle == nullptr) {
-        return false;
+        // No such object: nobody holds the lease. Any other failure tells nothing about the holder.
+        return GetLastError() != ERROR_FILE_NOT_FOUND;
     }
     CloseHandle(handle);
     return true;

@@ -7,6 +7,7 @@
 
 #include <array>
 #include <bit>
+#include <deque>
 #include <format>
 #include <thread>
 #include <unordered_map>
@@ -31,6 +32,27 @@ constexpr auto TIMEOUT_CHECK_PERIOD = std::chrono::milliseconds(10);
 // How often a client looks for started and killed servers without being told (a server that
 // starts or stops in an orderly way tells the connected clients at once).
 constexpr auto TOPOLOGY_POLL_PERIOD = std::chrono::seconds(1);
+
+// While calls wait in the client, the reader looks this often whether the server has read enough
+// of the call queue to send them (results that arrive make it look at once).
+constexpr auto BACKLOG_POLL_PERIOD = std::chrono::milliseconds(1);
+
+// Calls that had to wait are reported on stderr at most this often.
+constexpr auto DELAY_REPORT_PERIOD = std::chrono::seconds(5);
+
+// Events that did not reach the client are reported on stderr at most this often.
+constexpr auto DROP_LOG_PERIOD = std::chrono::seconds(1);
+
+constexpr auto DEFAULT_RESULT_SPIN = std::chrono::microseconds(200);
+
+constexpr size_t DEFAULT_BACKLOG_CALLS = 100000;
+constexpr size_t DEFAULT_BACKLOG_BYTES = 64u * 1024u * 1024u;
+
+int64_t steadyNs()
+{
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
 
 template <typename T>
 T readAt(const uint8_t *data, uint32_t offset)
@@ -63,8 +85,12 @@ struct IClientIPC::Transport final {
         SignalPtr signal;
         /// Calls may come from several threads; the ring takes one writer at a time.
         std::mutex callMtx;
+        /// Channel::droppedEvents as the reader thread saw it last (at first: as the client found it).
+        uint64_t seenDropped = 0;
     };
     std::array<Server, MAX_SERVERS> servers;
+    /// The service in this process's namespace: what the names of its system objects are made of.
+    std::string key;
     /// Bit per slot whose channel this client has set up.
     std::atomic<uint32_t> attached = 0;
     /// Bit per attached slot with a running server.
@@ -84,13 +110,63 @@ struct IClientIPC::Transport final {
 
     std::mutex pendingMtx;
     std::unordered_map<uint64_t, PendingCall> pending;
+    /// Calls with a callback that were handed to a server and are not answered yet (the ones in
+    /// `pending` with `sent` set). Guarded by pendingMtx.
+    size_t inFlight = 0;
+    /// Calls with a callback are registered only while the reader thread runs: it is the one
+    /// that takes their results and ends them when their time is up. Guarded by pendingMtx.
+    bool accepting = false;
+
+    /// A call that could not be sent when it was made.
+    struct Waiting {
+        uint64_t callId = 0;
+        bool hasCallback = false;
+        std::vector<uint8_t> call;
+    };
+    /// Guards the backlog and keeps the order of the calls: taken before pendingMtx.
+    std::mutex backlogMtx;
+    std::deque<Waiting> backlog;
+    size_t backlogBytes = 0;
+    size_t peakWaiting = 0;
+    size_t peakBytes = 0;
+    uint64_t unreportedDelays = 0;
+    std::chrono::steady_clock::time_point lastDelayReport;
+    /// backlog.size(), readable without the lock: while it is not 0 new calls go behind the backlog.
+    std::atomic<size_t> backlogCount = 0;
+    std::atomic<uint64_t> delayed = 0;
+    std::atomic<size_t> limitCalls = DEFAULT_BACKLOG_CALLS;
+    std::atomic<size_t> limitBytes = DEFAULT_BACKLOG_BYTES;
 
     std::thread readerThread;
     std::thread connectionThread;
     std::mutex connectionMtx;
     std::condition_variable connectionCv;
 
+    std::atomic<uint64_t> calls = 0;
+    std::atomic<uint64_t> callsRefused = 0;
+    std::atomic<uint64_t> results = 0;
+    std::atomic<uint64_t> timeouts = 0;
+    std::atomic<uint64_t> events = 0;
+    std::atomic<uint64_t> droppedEvents = 0;
+    /// Guards onDropped.
+    std::mutex dropMtx;
+    std::shared_ptr<std::function<void(uint64_t)>> onDropped;
+    std::atomic<bool> hasDropHandler = false;
+    /// Lost events not passed to a handler yet (there was none). Reader thread only.
+    uint64_t unreportedDrops = 0;
+    uint64_t unloggedDrops = 0;
+    std::chrono::steady_clock::time_point lastDropLog;
+
     std::atomic<int64_t> idleSpinUs = detail::DEFAULT_IDLE_SPIN.count();
+    std::atomic<int64_t> resultSpinUs = DEFAULT_RESULT_SPIN.count();
+    /// Set by a call with a result when it is sent: the reader then looks for the result for a
+    /// while instead of sleeping. Only a flag, so the way of a call does not read the clock.
+    std::atomic<bool> expecting = false;
+    /// Until when (steady clock, nanoseconds) the reader looks for that result. Reader thread only.
+    int64_t expectUntilNs = 0;
+    /// true while the reader thread sleeps on its signal (for this process; the servers have
+    /// Channel::clientSleeping).
+    std::atomic<bool> readerSleeping = false;
 };
 
 IClientIPC::IClientIPC(const std::string &name, std::shared_ptr<psi::thread::ILoop> loop, uint64_t configId)
@@ -100,7 +176,8 @@ IClientIPC::IClientIPC(const std::string &name, std::shared_ptr<psi::thread::ILo
     , m_transport(std::make_unique<Transport>())
 {
     // A program built for another configuration than the library gets a client that cannot connect.
-    if (detail::isLibraryConfig(configId, "IClientIPC", name)) {
+    if (detail::isValidServiceName(name, "IClientIPC") && detail::isLibraryConfig(configId, "IClientIPC", name)) {
+        m_transport->key = detail::serviceKey(name);
         m_hasChannel = claimChannel();
         refreshServers();
     }
@@ -139,7 +216,7 @@ bool IClientIPC::claimChannel()
 {
     auto &t = *m_transport;
 
-    const auto segment = detail::openSegment(m_serviceName, 0);
+    const auto segment = detail::openSegment(t.key, 0);
     t.servers[0].memory = segment.memory;
     t.servers[0].space = segment.space;
     if (!segment.space) {
@@ -148,7 +225,7 @@ bool IClientIPC::claimChannel()
     }
 
     for (uint16_t channel = 0; channel < Transport::CHANNELS; ++channel) {
-        auto lease = ProcessLease::tryAcquire(object_name::clientLease(m_serviceName, channel));
+        auto lease = ProcessLease::tryAcquire(object_name::clientLease(t.key, channel));
         if (!lease) {
             continue; // a live client owns it
         }
@@ -163,7 +240,7 @@ bool IClientIPC::claimChannel()
         // Slot 0 holds the generation counter of the channel in all slots.
         t.generation = sharedAtomic(segment.space->channels[channel].generation).fetch_add(1) + 1;
         m_generation = static_cast<uint16_t>(t.generation);
-        t.wake = makeSignal(object_name::clientSignal(m_serviceName, channel));
+        t.wake = makeSignal(object_name::clientSignal(t.key, channel));
 
         // The first server of a service takes slot 0, so the client is set up there before any
         // server exists: calls and subscriptions made now are not lost.
@@ -182,7 +259,7 @@ bool IClientIPC::attachServer(uint16_t slot)
     auto &server = t.servers[slot];
 
     if (!server.space) {
-        const auto segment = detail::openSegment(m_serviceName, slot);
+        const auto segment = detail::openSegment(t.key, slot);
         if (!segment.space) {
             return false;
         }
@@ -196,10 +273,12 @@ bool IClientIPC::attachServer(uint16_t slot)
     // unread by the server are still executed; their results carry its generation and are ignored.
     channel.results.discard();
     channel.events.discard();
+    // Nor are the events its predecessor lost.
+    server.seenDropped = sharedAtomic(channel.droppedEvents).load();
     sharedAtomic(channel.clientSleeping).store(0);
 
     server.channel = &channel;
-    server.signal = makeSignal(object_name::serverSignal(m_serviceName, slot));
+    server.signal = makeSignal(object_name::serverSignal(t.key, slot));
     sharedAtomic(server.space->clientMask).fetch_or(uint64_t(1) << m_clientId);
     t.attached.fetch_or(1u << slot);
 
@@ -223,7 +302,7 @@ void IClientIPC::refreshServers()
 
     uint32_t live = 0;
     for (uint16_t slot = 0; slot < MAX_SERVERS; ++slot) {
-        if (!ProcessLease::isHeld(object_name::serverLease(m_serviceName, slot))) {
+        if (!ProcessLease::isHeld(object_name::serverLease(t.key, slot))) {
             continue;
         }
 
@@ -234,7 +313,7 @@ void IClientIPC::refreshServers()
             }
         } else if (!server.space) {
             // No channel: the client cannot call, but it still reports whether a server runs.
-            const auto segment = detail::openSegment(m_serviceName, slot);
+            const auto segment = detail::openSegment(t.key, slot);
             server.memory = segment.memory;
             server.space = segment.space;
         }
@@ -262,6 +341,10 @@ bool IClientIPC::connect()
         return false;
     }
 
+    {
+        std::lock_guard<std::mutex> lock(m_transport->pendingMtx);
+        m_transport->accepting = true;
+    }
     m_isActive = true;
     m_transport->readerThread = std::thread([this]() { readData(); });
     return true;
@@ -291,6 +374,103 @@ void IClientIPC::setIdleSpin(std::chrono::microseconds spin)
     m_transport->idleSpinUs.store(std::max<int64_t>(0, spin.count()));
 }
 
+void IClientIPC::setResultSpin(std::chrono::microseconds spin)
+{
+    m_transport->resultSpinUs.store(std::max<int64_t>(0, spin.count()));
+}
+
+void IClientIPC::expectResult()
+{
+    auto &t = *m_transport;
+    const int64_t spinUs = t.resultSpinUs.load(std::memory_order_relaxed);
+    if (spinUs <= 0) {
+        return;
+    }
+    // This flag first, then the reader's; the reader sets its flag first and then looks at this one.
+    // Not sequentially consistent on this side (it is on the way of every call): at worst the
+    // reader falls asleep once more and is woken by the server with the result, as without this.
+    t.expecting.store(true, std::memory_order_relaxed);
+    if (t.readerSleeping.load(std::memory_order_relaxed) && t.readerSleeping.exchange(false)) {
+        notifySignal(t.wake.get());
+    }
+}
+
+void IClientIPC::awaitResult(const std::atomic<bool> &ready) const
+{
+    const int64_t spinUs = m_transport->resultSpinUs.load(std::memory_order_relaxed);
+    if (spinUs <= 0 || !m_isActive) {
+        return;
+    }
+    const int64_t until = steadyNs() + spinUs * 1000;
+    for (unsigned step = 0; !ready.load(std::memory_order_acquire) && steadyNs() < until; ++step) {
+        detail::IdleSpin::pause(step);
+    }
+}
+
+void IClientIPC::setCallBacklogLimit(size_t calls, size_t bytes)
+{
+    m_transport->limitCalls.store(calls);
+    m_transport->limitBytes.store(bytes);
+}
+
+IClientIPC::CallBacklog IClientIPC::callBacklog() const
+{
+    auto &t = *m_transport;
+    std::lock_guard<std::mutex> lock(t.backlogMtx);
+    CallBacklog result;
+    result.waiting = t.backlog.size();
+    result.waitingBytes = t.backlogBytes;
+    result.peakWaiting = t.peakWaiting;
+    result.peakBytes = t.peakBytes;
+    result.delayed = t.delayed.load();
+    return result;
+}
+
+uint64_t IClientIPC::delayedCalls() const
+{
+    return m_transport->delayed.load();
+}
+
+void IClientIPC::setDroppedEventsHandler(std::function<void(uint64_t dropped)> handler)
+{
+    auto &t = *m_transport;
+    std::lock_guard<std::mutex> lock(t.dropMtx);
+    t.onDropped = handler ? std::make_shared<std::function<void(uint64_t)>>(std::move(handler)) : nullptr;
+    t.hasDropHandler.store(t.onDropped != nullptr);
+    notifySignal(t.wake.get()); // the reader passes on what was lost before
+}
+
+uint64_t IClientIPC::droppedEvents() const
+{
+    return m_transport->droppedEvents.load();
+}
+
+IClientIPC::Stats IClientIPC::stats() const
+{
+    auto &t = *m_transport;
+    Stats result;
+    result.calls = t.calls.load();
+    result.callsRefused = t.callsRefused.load();
+    result.results = t.results.load();
+    result.timeouts = t.timeouts.load();
+    result.events = t.events.load();
+    result.eventsDropped = t.droppedEvents.load();
+    result.backlog = callBacklog();
+    {
+        std::lock_guard<std::mutex> lock(t.pendingMtx);
+        result.waitingForResult = t.pending.size();
+    }
+    result.liveServers = static_cast<uint16_t>(std::popcount(t.live.load()));
+    result.callQueueBytes = Transport::Space::CALL_RING_SZ;
+    const uint32_t attached = t.attached.load();
+    for (uint16_t slot = 0; slot < MAX_SERVERS; ++slot) {
+        if (attached & (1u << slot)) {
+            result.callQueueBytesUsed = std::max(result.callQueueBytesUsed, t.servers[slot].channel->calls.used());
+        }
+    }
+    return result;
+}
+
 void IClientIPC::removeEventListener(uint64_t listenerId)
 {
     m_evListeners->remove(listenerId);
@@ -307,6 +487,140 @@ void IClientIPC::publishEventMask()
     }
 }
 
+IClientIPC::SendResult IClientIPC::submitCall(const uint8_t *call,
+                                               uint32_t sz,
+                                               uint64_t callId,
+                                               bool hasCallback,
+                                               bool reserved)
+{
+    const auto result = routeCall(call, sz, callId, hasCallback, reserved);
+    (isRefused(result) ? m_transport->callsRefused : m_transport->calls).fetch_add(1, std::memory_order_relaxed);
+    return result;
+}
+
+IClientIPC::SendResult IClientIPC::routeCall(const uint8_t *call,
+                                              uint32_t sz,
+                                              uint64_t callId,
+                                              bool hasCallback,
+                                              bool reserved)
+{
+    if (!m_hasChannel) {
+        return SendResult::QueueFull;
+    }
+
+    auto &t = *m_transport;
+
+    // The usual way: nothing waits, so this call does not overtake anything.
+    if (hasCallback ? reserved : t.backlogCount.load(std::memory_order_relaxed) == 0) {
+        if (sendCall(call, sz)) {
+            if (hasCallback) {
+                expectResult();
+            }
+            return SendResult::Sent;
+        }
+        if (reserved) {
+            std::lock_guard<std::mutex> lock(t.pendingMtx);
+            auto itr = t.pending.find(callId);
+            if (itr != t.pending.end() && itr->second.sent) {
+                itr->second.sent = false;
+                --t.inFlight;
+            }
+        }
+    }
+
+    std::lock_guard<std::mutex> lock(t.backlogMtx);
+    flushBacklog();
+    if (t.backlog.empty() && trySend(call, sz, callId, hasCallback)) {
+        return SendResult::Sent;
+    }
+
+    // Without the reader thread nobody would send the call later.
+    if (!m_isActive || t.backlog.size() >= t.limitCalls.load() || t.backlogBytes + sz > t.limitBytes.load()) {
+        if (hasCallback) {
+            std::lock_guard<std::mutex> pendingLock(t.pendingMtx);
+            if (t.inFlight >= Transport::MAX_PENDING) {
+                return SendResult::NoCallbackSpace;
+            }
+        }
+        return SendResult::QueueFull;
+    }
+
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wunsafe-buffer-usage"
+    t.backlog.push_back(Transport::Waiting {callId, hasCallback, std::vector<uint8_t>(call, call + sz)});
+#pragma clang diagnostic pop
+    t.backlogBytes += sz;
+    t.peakWaiting = std::max(t.peakWaiting, t.backlog.size());
+    t.peakBytes = std::max(t.peakBytes, t.backlogBytes);
+    t.backlogCount.store(t.backlog.size());
+    ++t.delayed;
+    ++t.unreportedDelays;
+
+    const auto now = std::chrono::steady_clock::now();
+    if (now - t.lastDelayReport >= DELAY_REPORT_PERIOD) {
+        std::cerr << "[IClientIPC] " << t.unreportedDelays << " call(s) to [" << m_serviceName
+                  << "] had to wait in the client: the server does not keep up (waiting now: " << t.backlog.size()
+                  << ")" << std::endl;
+        t.unreportedDelays = 0;
+        t.lastDelayReport = now;
+    }
+
+    if (t.backlog.size() == 1) {
+        notifySignal(t.wake.get()); // the reader may be asleep for long
+    }
+    return SendResult::Queued;
+}
+
+bool IClientIPC::trySend(const uint8_t *call, uint32_t sz, uint64_t callId, bool hasCallback)
+{
+    auto &t = *m_transport;
+
+    // Counted before it is written: its result may come at once.
+    if (hasCallback) {
+        std::lock_guard<std::mutex> lock(t.pendingMtx);
+        auto itr = t.pending.find(callId);
+        if (itr == t.pending.end()) {
+            return true; // timed out while it waited: there is nothing to send
+        }
+        if (t.inFlight >= Transport::MAX_PENDING) {
+            return false;
+        }
+        itr->second.sent = true;
+        ++t.inFlight;
+    }
+
+    if (sendCall(call, sz)) {
+        if (hasCallback) {
+            expectResult();
+        }
+        return true;
+    }
+
+    if (hasCallback) {
+        std::lock_guard<std::mutex> lock(t.pendingMtx);
+        auto itr = t.pending.find(callId);
+        if (itr != t.pending.end() && itr->second.sent) {
+            itr->second.sent = false;
+            --t.inFlight;
+        }
+    }
+    return false;
+}
+
+void IClientIPC::flushBacklog()
+{
+    auto &t = *m_transport;
+    while (!t.backlog.empty()) {
+        auto &front = t.backlog.front();
+        if (!trySend(front.call.data(), static_cast<uint32_t>(front.call.size()), front.callId, front.hasCallback)) {
+            break;
+        }
+        t.backlogBytes -= front.call.size();
+        t.backlog.pop_front();
+    }
+    t.backlogCount.store(t.backlog.size());
+}
+
 bool IClientIPC::sendCall(const uint8_t *call, uint32_t sz)
 {
     if (!m_hasChannel) {
@@ -317,7 +631,8 @@ bool IClientIPC::sendCall(const uint8_t *call, uint32_t sz)
 
     // The servers that run now, in turn. Without any, the call waits in slot 0: that is where
     // the first server to start looks.
-    uint32_t candidates = t.live.load(std::memory_order_relaxed) & t.attached.load(std::memory_order_relaxed);
+    // Not relaxed: a slot's bit in `attached` is what publishes its channel pointers to this thread.
+    uint32_t candidates = t.live.load() & t.attached.load();
     if (candidates == 0) {
         candidates = 1u;
     }
@@ -356,21 +671,41 @@ bool IClientIPC::sendCall(const uint8_t *call, uint32_t sz)
     return false;
 }
 
-bool IClientIPC::addPending(uint64_t callId, PendingCall &&call)
+std::optional<bool> IClientIPC::addPending(uint64_t callId, PendingCall &&call)
 {
     auto &t = *m_transport;
     std::lock_guard<std::mutex> lock(t.pendingMtx);
-    if (t.pending.size() >= Transport::MAX_PENDING) {
-        return false;
+    if (!t.accepting) {
+        return std::nullopt;
+    }
+    // Behind waiting calls, or with too many unanswered ones, the call goes to the backlog.
+    const bool reserved = t.backlogCount.load(std::memory_order_relaxed) == 0 && t.inFlight < Transport::MAX_PENDING;
+    if (reserved) {
+        call.sent = true;
+        ++t.inFlight;
     }
     t.pending.emplace(callId, std::move(call));
+    return reserved;
+}
+
+bool IClientIPC::cancelPending(uint64_t callId)
+{
+    auto &t = *m_transport;
+    std::lock_guard<std::mutex> lock(t.pendingMtx);
+    auto itr = t.pending.find(callId);
+    if (itr == t.pending.end()) {
+        return false;
+    }
+    if (itr->second.sent) {
+        --t.inFlight;
+    }
+    t.pending.erase(itr);
     return true;
 }
 
-void IClientIPC::cancelPending(uint64_t callId)
+std::string IClientIPC::reportRefused(SendResult result, uint16_t methodId, uint64_t callId) const
 {
-    std::lock_guard<std::mutex> lock(m_transport->pendingMtx);
-    m_transport->pending.erase(callId);
+    return result == SendResult::NoCallbackSpace ? reportNoCallbackSpace(callId) : reportNotSent(methodId, callId);
 }
 
 std::string IClientIPC::reportNotSent(uint16_t methodId, uint64_t callId) const
@@ -391,6 +726,20 @@ std::string IClientIPC::reportNoCallbackSpace(uint64_t callId) const
 {
     auto error = std::format("Not enough space for callback processing, callId: {}", callId);
     std::cout << error << std::endl;
+    return error;
+}
+
+std::string IClientIPC::reportNotConnected(uint16_t methodId, uint64_t callId) const
+{
+    auto error = m_hasChannel ? std::format("IPC client is not connected, call is not made: methodId: {}, clientId: {}, "
+                                            "callId: {}",
+                                            methodId,
+                                            m_clientId,
+                                            callId)
+                              : std::format("IPC client has no channel, call is not sent: methodId: {}, callId: {}",
+                                            methodId,
+                                            callId);
+    std::cerr << error << std::endl;
     return error;
 }
 
@@ -449,6 +798,7 @@ void IClientIPC::readData()
         }
 
         bool got = false;
+        uint64_t lost = 0;
         forEachAttached([&](Transport::Server &server) {
             auto &channel = *server.channel;
             if (const uint32_t sz = channel.results.readAll(buffer.data())) {
@@ -460,11 +810,27 @@ void IClientIPC::readData()
                 }
                 takeResults(buffer.data(), sz);
             }
+            // The counter of lost events is read before the events: an event was lost when the queue
+            // was full of earlier ones, and those are all taken now, before the loss is reported.
+            const uint64_t dropped = sharedAtomic(channel.droppedEvents).load();
             if (const uint32_t sz = channel.events.readAll(buffer.data())) {
                 got = true;
                 takeEvents(buffer.data(), sz);
             }
+            if (dropped != server.seenDropped) {
+                lost += dropped > server.seenDropped ? dropped - server.seenDropped : 0;
+                server.seenDropped = dropped;
+            }
         });
+        if (lost != 0 || (t.unreportedDrops != 0 && t.hasDropHandler.load(std::memory_order_relaxed))) {
+            reportDroppedEvents(lost);
+        }
+
+        // Calls that wait in the client: the results just taken made room, or the server read on.
+        if (t.backlogCount.load(std::memory_order_relaxed) != 0) {
+            std::lock_guard<std::mutex> lock(t.backlogMtx);
+            flushBacklog();
+        }
 
         const auto now = std::chrono::steady_clock::now();
         if (now - lastTimeoutCheck >= TIMEOUT_CHECK_PERIOD) {
@@ -486,18 +852,34 @@ void IClientIPC::readData()
             detail::IdleSpin::pause(spinStep++);
             continue;
         }
+        // A call was just sent: its result is on its way (see setResultSpin()).
+        if (t.expecting.load(std::memory_order_relaxed)) {
+            t.expecting.store(false, std::memory_order_relaxed);
+            t.expectUntilNs = steadyNs() + t.resultSpinUs.load(std::memory_order_relaxed) * 1000;
+        }
+        if (t.expectUntilNs != 0 && steadyNs() < t.expectUntilNs) {
+            detail::IdleSpin::pause(spinStep++);
+            continue;
+        }
+        t.expectUntilNs = 0;
 
         lastTimeoutCheck = now;
-        const auto wait = failTimedOutCalls();
+        auto wait = failTimedOutCalls();
+        if (t.backlogCount.load(std::memory_order_relaxed) != 0) {
+            wait = std::min(wait, std::chrono::duration_cast<std::chrono::milliseconds>(BACKLOG_POLL_PERIOD));
+        }
 
         // Nothing to read: sleep until a server signals. The flag is set first and the rings
         // are looked at once more after it, so what is written in between is not missed: its
         // writer sees the flag (and signals), or this check sees its data.
         forEachAttached([](Transport::Server &server) { sharedAtomic(server.channel->clientSleeping).store(1); });
+        t.readerSleeping.store(true);
 
-        bool idle = sharedAtomic(directory->topologyEpoch).load() == t.seenEpoch.load();
+        bool idle = sharedAtomic(directory->topologyEpoch).load() == t.seenEpoch.load()
+                    && !t.expecting.load();
         forEachAttached([&idle](Transport::Server &server) {
-            idle = idle && server.channel->results.empty() && server.channel->events.empty();
+            idle = idle && server.channel->results.empty() && server.channel->events.empty()
+                   && sharedAtomic(server.channel->droppedEvents).load() == server.seenDropped;
         });
 
         if (idle && m_isActive) {
@@ -510,10 +892,54 @@ void IClientIPC::readData()
             }
         }
 
+        t.readerSleeping.store(false);
         forEachAttached([](Transport::Server &server) { sharedAtomic(server.channel->clientSleeping).store(0); });
     }
 
+    // Nobody sends the waiting calls any more. Those with a callback are failed below; a call
+    // made from now on is refused (m_isActive is checked with backlogMtx held).
+    {
+        std::lock_guard<std::mutex> lock(t.backlogMtx);
+        size_t lost = 0;
+        for (const auto &waiting : t.backlog) {
+            lost += waiting.hasCallback ? 0 : 1;
+        }
+        if (lost != 0) {
+            std::cerr << "[IClientIPC] " << lost << " call(s) without a result to [" << m_serviceName
+                      << "] were not sent: the client disconnected while they waited" << std::endl;
+        }
+        t.backlog.clear();
+        t.backlogBytes = 0;
+        t.backlogCount.store(0);
+    }
     failPendingCalls();
+}
+
+void IClientIPC::reportDroppedEvents(uint64_t lost)
+{
+    auto &t = *m_transport;
+    t.droppedEvents += lost;
+    t.unreportedDrops += lost;
+    t.unloggedDrops += lost;
+
+    const auto now = std::chrono::steady_clock::now();
+    if (t.unloggedDrops != 0 && now - t.lastDropLog >= DROP_LOG_PERIOD) {
+        std::cerr << "[IClientIPC] " << t.unloggedDrops << " event(s) of [" << m_serviceName
+                  << "] did not reach this client: it does not read them fast enough (clientId: " << m_clientId << ")"
+                  << std::endl;
+        t.unloggedDrops = 0;
+        t.lastDropLog = now;
+    }
+
+    std::shared_ptr<std::function<void(uint64_t)>> handler;
+    {
+        std::lock_guard<std::mutex> lock(t.dropMtx);
+        handler = t.onDropped;
+    }
+    if (handler) {
+        run([handler, count = t.unreportedDrops]() { (*handler)(count); });
+        t.unreportedDrops = 0;
+    }
 }
 
 void IClientIPC::takeResults(uint8_t *data, uint32_t sz)
@@ -525,9 +951,9 @@ void IClientIPC::takeResults(uint8_t *data, uint32_t sz)
     for (uint32_t i = 0; i + RESULT_HEAD_SZ <= sz;) {
         const auto callId = readAt<uint64_t>(data, i);
         const auto generation = readAt<uint16_t>(data, i + 8);
-        const auto resultSz = readAt<uint16_t>(data, i + 10);
+        const auto resultSz = readAt<uint32_t>(data, i + 10);
         i += RESULT_HEAD_SZ;
-        if (i + resultSz > sz) {
+        if (resultSz > sz - i) {
             break;
         }
         uint8_t *result = data + i;
@@ -549,15 +975,23 @@ void IClientIPC::takeResults(uint8_t *data, uint32_t sz)
             }
             call = std::move(itr->second);
             t.pending.erase(itr);
+            if (t.pending.empty()) {
+                // Nothing is on its way any more (a call made from now on sets the flag again).
+                t.expectUntilNs = 0;
+            }
+            t.results.fetch_add(1, std::memory_order_relaxed);
+            if (call.sent) {
+                --t.inFlight;
+            }
         }
 
         if (m_loop) {
             // Runs later on the loop: the reader's buffer is reused by then.
             auto copy = std::make_shared<uint8_t[]>(resultSz ? resultSz : 1u);
             std::memcpy(copy.get(), result, resultSz);
-            m_loop->invoke([fn = std::move(call.onData), copy]() { fn(copy.get()); });
+            m_loop->invoke([fn = std::move(call.onData), copy, resultSz]() { fn(copy.get(), resultSz); });
         } else {
-            call.onData(result);
+            call.onData(result, resultSz);
         }
     }
 #pragma clang diagnostic pop
@@ -571,13 +1005,14 @@ void IClientIPC::takeEvents(const uint8_t *data, uint32_t sz)
 #pragma clang diagnostic ignored "-Wunsafe-buffer-usage"
     for (uint32_t i = 0; i + EVENT_HEAD_SZ <= sz;) {
         const auto eventId = readAt<uint16_t>(data, i);
-        const auto eventSz = readAt<uint16_t>(data, i + 2);
+        const auto eventSz = readAt<uint32_t>(data, i + 2);
         i += EVENT_HEAD_SZ;
-        if (i + eventSz > sz) {
+        if (eventSz > sz - i) {
             break;
         }
         const uint8_t *event = data + i;
         i += eventSz;
+        m_transport->events.fetch_add(1, std::memory_order_relaxed);
 
         targets.clear();
         {
@@ -625,6 +1060,9 @@ std::chrono::milliseconds IClientIPC::failTimedOutCalls()
         const auto now = std::chrono::steady_clock::now();
         for (auto itr = t.pending.begin(); itr != t.pending.end();) {
             if (itr->second.deadline <= now) {
+                if (itr->second.sent) {
+                    --t.inFlight;
+                }
                 expired.emplace_back(itr->first, std::move(itr->second));
                 itr = t.pending.erase(itr);
                 continue;
@@ -636,6 +1074,7 @@ std::chrono::milliseconds IClientIPC::failTimedOutCalls()
         }
     }
 
+    t.timeouts += expired.size();
     for (auto &[callId, call] : expired) {
         auto error = std::format("IPC timeout ({} ms), methodId: {}, clientId: {}, callId: {}",
                                  call.timeoutMs,
@@ -655,6 +1094,8 @@ void IClientIPC::failPendingCalls()
     {
         std::lock_guard<std::mutex> lock(m_transport->pendingMtx);
         pending.swap(m_transport->pending);
+        m_transport->inFlight = 0;
+        m_transport->accepting = false; // a call made from now on is refused, not left without an end
     }
 
     // Results that still come find no waiting call and are dropped.

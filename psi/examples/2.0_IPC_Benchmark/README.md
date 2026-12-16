@@ -121,6 +121,22 @@ after all the runs above, which fill the three queues of the client's channel co
 The 6 MB of the segment are the same pages in both processes: they are counted in each
 process's number but exist once.
 
+### Bursts: more calls at once than the queues take
+
+`<exe> burst <service> <N>` makes N calls with a callback without waiting for any result. Only
+1024 calls of a client (512 in the 32 KB configuration) may wait for a result at a time; the
+rest waits in the client and follows as results come back. Here the server's handler costs
+20 us (`PSI_BENCH_WORK_US=20`), so it sets the pace: about 48 000 calls/s.
+
+| Calls made at once | Windows | Linux | Waited in the client | Client memory while they waited |
+|---|---|---|---|---|
+| 10 000 | all answered in 205 ms | all answered in 207 ms | about 9 000 | +5 MB / +2.5 MB |
+| 100 000 | all answered in 2.05 s | all answered in 2.05 s | about 99 000 | +39 MB / +26 MB |
+
+No call failed, in either configuration. A waiting call takes 0.3 - 0.5 KB (its arguments,
+20 bytes here, are the smallest part; the rest is the callback and its bookkeeping). With a
+server that answers at once nothing waits: 10 000 calls are made and answered in 7 ms.
+
 ### More clients
 
 Calls with a callback, up to 64 in flight per client, total of all clients. Before, every client
@@ -152,6 +168,55 @@ server process of the same service adds as much (4 clients, total):
 | 8 | 391 k/s | 388 k/s |
 
 Before, further servers on a service gave nothing (they shared one queue and its locks).
+
+### Since v0.0.14: 1 MB messages, and calls after a pause
+
+The numbers in the sections above were taken before v0.0.14. Two things changed since.
+
+**The client waits for the result of a call it has just sent** (`setResultSpin()`, 200 us by
+default; `PSI_BENCH_RESULT_SPIN_US=0` turns it off here). A call with a result wakes the reader of
+its client at once, and the reader and the calling thread look for the result for a moment before
+they sleep. One client, one server, a returning call with 400 B there and back:
+
+| | Windows off | Windows on | Linux off | Linux on |
+|---|---|---|---|---|
+| After a 20 ms pause, p50 | 107 us | 75 us | 186 - 193 us | 146 - 163 us |
+| After a 20 ms pause, p99 | 214 - 230 us | 186 - 190 us | 364 us | 380 - 486 us |
+| Back to back | 684 k/s, 1.5 us | 705 k/s, 1.4 us | 228 k/s, 4.4 us | 704 k/s, 1.4 us |
+| Calls with a callback, up to 64 in flight | 1.35 - 1.42 M/s | 1.39 - 1.49 M/s | 1.25 - 1.29 M/s | 1.17 - 1.32 M/s |
+
+What is left after a pause is the wake-up of the sleeping server thread, which on this machine
+(Linux in a WSL2 virtual machine) is most of the 150 us; the tail (p99) did not get better.
+
+**The 1 MB configuration** (`PSI_EXAMPLE_2.0_IPC_Benchmark_1M`, library `psi-shared-1m`: 8
+clients, 4 MB + 4 MB + 4 MB queues per client, 96 MB of address space per server) next to the
+32 KB one. A returning call carries a string of the given size there and back (p50 / p99):
+
+| Returning call | Windows 32 KB | Windows 1 MB | Linux 32 KB | Linux 1 MB |
+|---|---|---|---|---|
+| 400 B, back to back | 448 k/s, 2.0 / 5 us | 457 k/s, 1.8 / 5.5 us | 541 k/s, 1.5 / 5 us | 505 k/s, 1.6 / 6 us |
+| 32 KB, back to back | 22 k/s, 21 / 145 us | 22 k/s, 22 / 146 us | 71 k/s, 13 / 34 us | 70 k/s, 13 / 33 us |
+| 1 MB, back to back | does not fit | 430 /s, 2.2 / 2.7 ms | does not fit | 395 /s, 2.5 / 3.0 ms |
+| 400 B, after a 20 ms pause | 84 / 200 us | 84 / 183 us | 160 / 390 us | 167 / 430 us |
+| 32 KB, after a 20 ms pause | 266 / 452 us | 259 / 450 us | 195 / 420 us | 203 / 527 us |
+| 1 MB, after a 20 ms pause | does not fit | 2.7 / 3.6 ms | does not fit | 3.2 / 4.3 ms |
+
+| Event, one subscriber, none lost | Windows 32 KB | Windows 1 MB | Linux 32 KB | Linux 1 MB |
+|---|---|---|---|---|
+| 400 B | 6.1 M/s | 6.6 M/s | 9.6 M/s | 10.1 M/s |
+| 32 KB | 313 k/s | 167 k/s | 286 k/s | 315 k/s |
+| 1 MB | does not fit | 7.4 k/s | does not fit | 7.8 k/s |
+
+| Memory | Windows 32 KB | Windows 1 MB | Linux 32 KB | Linux 1 MB |
+|---|---|---|---|---|
+| Server, idle / after the runs | 7.2 / 13.2 MB | 9.2 / 24.1 MB | 5.6 / 11.6 MB | 7.8 / 20.8 MB |
+| Client, idle | 7.3 MB | 9.3 MB | 5.6 MB | 7.8 MB |
+| Segment really allocated after the runs (one client) | | | 6.2 MB | 12.3 MB |
+
+Small messages cost the same in both configurations. The runs fill the three queues of the
+client's channel completely, so "after" is the most one client costs: 6 MB of shared memory with
+32 KB, 12 MB with 1 MB, counted in the server and in that client. A process also has a buffer of
+the size of a queue (2 MB / 4 MB), which is the difference in the idle numbers.
 
 ### Staying awake after a message
 

@@ -40,20 +40,23 @@ public:
         }
     }
 
+    /// What a result takes besides its values: the error code (2 bytes) and the size of the values (4).
+    static constexpr size_t RESULT_HEAD = sizeof(uint16_t) + sizeof(uint32_t);
+
     /// @return bytes that serialize() writes for this result (it does not check the size itself).
     static inline size_t serializedSize(uint16_t error_code, const std::string &error_msg, const Args &...args)
     {
         if (error_code != IPCError::None) {
             return sizeof(uint16_t) + serializer::serializedSize(error_msg);
         }
-        return 2 * sizeof(uint16_t) + (size_t(0) + ... + serializer::serializedSize(args));
+        return RESULT_HEAD + (size_t(0) + ... + serializer::serializedSize(args));
     }
 
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wunsafe-buffer-usage"
-    static inline uint16_t serialize(uint8_t *buffer, uint16_t error_code, const std::string &error_msg, const Args &...args)
+    static inline uint32_t serialize(uint8_t *buffer, uint16_t error_code, const std::string &error_msg, const Args &...args)
     {
-        uint16_t offset = 0;
+        uint32_t offset = 0;
 
         std::memcpy(buffer + offset, &error_code, sizeof(uint16_t));
         offset += sizeof(uint16_t);
@@ -63,47 +66,52 @@ public:
             return offset;
         }
 
-        uint16_t payload_sz = 0;
-        uint16_t payload_offset = offset + sizeof(uint16_t);
+        uint32_t payload_sz = 0;
+        const uint32_t payload_offset = offset + sizeof(uint32_t);
         if constexpr (sizeof...(Args) > 0) {
-            uint16_t inner_sz = 0;
+            uint32_t inner_sz = 0;
             fnPerTuple(
                 [&](const auto &arg) -> int {
                     serializer::serializeTuple(buffer + payload_offset, arg, inner_sz);
                     return 1;
                 },
                 std::tuple<Args...>(args...));
-            payload_sz = static_cast<uint16_t>(inner_sz);
+            payload_sz = inner_sz;
         }
-        std::memcpy(buffer + offset, &payload_sz, sizeof(uint16_t));
-        offset += sizeof(uint16_t) + payload_sz;
+        std::memcpy(buffer + offset, &payload_sz, sizeof(uint32_t));
+        offset += sizeof(uint32_t) + payload_sz;
 
         return offset;
     }
 
-    static inline void deserialize(uint8_t *data, uint16_t &error_code, std::string &error_msg, ArgsTuple &args)
+    /**
+     * @brief Read a result of @p size bytes written by serialize().
+     * @return false if the bytes are not such a result (they end too early, a length inside
+     *         them points beyond their end, or something is left over); nothing can be trusted then.
+     */
+    static inline bool deserialize(const uint8_t *data,
+                                   size_t size,
+                                   uint16_t &error_code,
+                                   std::string &error_msg,
+                                   ArgsTuple &args)
     {
-        uint16_t offset = 0;
+        deserializer::Reader reader(data, size);
 
-        error_code = deserializer::deserializeType<uint16_t>(data, offset);
+        error_code = deserializer::read<uint16_t>(reader);
+        if (!reader.ok) {
+            return false;
+        }
         if (error_code != IPCError::None) {
-            error_msg = deserializer::deserializeType<std::string>(data, offset);
-            return;
+            error_msg = deserializer::read<std::string>(reader);
+            return reader.finished();
         }
 
-        uint16_t payload_sz = deserializer::deserializeType<uint16_t>(data, offset);
-        if constexpr (sizeof...(Args) == 0) {
-            return;
+        const uint32_t payload_sz = deserializer::read<uint32_t>(reader);
+        if (!reader.ok || payload_sz != reader.left()) {
+            return false;
         }
-
-        uint16_t innerOffset = 0;
-        fnPerTuple(
-            [&](auto &arg) -> int {
-                deserializer::deserializeTuple(arg, data + offset, innerOffset);
-                return 1;
-            },
-            args);
-        offset += innerOffset;
+        deserializer::readTuple(args, reader);
+        return reader.finished();
     }
 #pragma clang diagnostic pop
 

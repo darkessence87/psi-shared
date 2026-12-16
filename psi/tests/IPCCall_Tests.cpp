@@ -9,7 +9,7 @@ using namespace psi::test;
 
 TEST(IPCCall_Tests, IPCCall_serialize)
 {
-    constexpr uint64_t kSize = 6 + sizeof(uint64_t) + sizeof(uint16_t);
+    constexpr uint64_t kSize = 6 + sizeof(uint64_t) + sizeof(uint32_t);
 
     uint8_t buffer[64];
 
@@ -26,13 +26,13 @@ TEST(IPCCall_Tests, IPCCall_serialize)
         uint16_t method {};
         uint16_t client {};
         uint16_t cbIndex {};
-        uint16_t callSz {};
+        uint32_t callSz {};
 
         memcpy(&callId, buffer, 8);
         memcpy(&method, buffer + 8, 2);
         memcpy(&client, buffer + 10, 2);
         memcpy(&cbIndex, buffer + 12, 2);
-        memcpy(&callSz, buffer + 14, 2);
+        memcpy(&callSz, buffer + 14, 4);
 
         EXPECT_EQ(callId, 0);
         EXPECT_EQ(method, 0);
@@ -56,13 +56,13 @@ TEST(IPCCall_Tests, IPCCall_serialize)
         uint16_t method {};
         uint16_t client {};
         uint16_t cbIndex {};
-        uint16_t callSz {};
+        uint32_t callSz {};
 
         memcpy(&callId, buffer, 8);
         memcpy(&method, buffer + 8, 2);
         memcpy(&client, buffer + 10, 2);
         memcpy(&cbIndex, buffer + 12, 2);
-        memcpy(&callSz, buffer + 14, 2);
+        memcpy(&callSz, buffer + 14, 4);
 
         EXPECT_EQ(callId, call.m_call_id);
         EXPECT_EQ(method, call.m_method_id);
@@ -87,13 +87,13 @@ TEST(IPCCall_Tests, IPCCall_serialize)
         uint16_t method {};
         uint16_t client {};
         uint16_t cbIndex {};
-        uint16_t callSz {};
+        uint32_t callSz {};
 
         memcpy(&callId, buffer, 8);
         memcpy(&method, buffer + 8, 2);
         memcpy(&client, buffer + 10, 2);
         memcpy(&cbIndex, buffer + 12, 2);
-        memcpy(&callSz, buffer + 14, 2);
+        memcpy(&callSz, buffer + 14, 4);
 
         EXPECT_EQ(callId, call.m_call_id);
         EXPECT_EQ(method, call.m_method_id);
@@ -107,12 +107,12 @@ TEST(IPCCall_Tests, IPCCall_deserialize)
 {
     uint8_t buffer[128];
 
-    auto writeRaw = [&](uint64_t callId, uint16_t method, uint16_t client, uint16_t cbIndex, uint16_t callSz, size_t offset) {
+    auto writeRaw = [&](uint64_t callId, uint16_t method, uint16_t client, uint16_t cbIndex, uint32_t callSz, size_t offset) {
         memcpy(buffer + offset + 0, &callId, 8);
         memcpy(buffer + offset + 8, &method, 2);
         memcpy(buffer + offset + 10, &client, 2);
         memcpy(buffer + offset + 12, &cbIndex, 2);
-        memcpy(buffer + offset + 14, &callSz, 2);
+        memcpy(buffer + offset + 14, &callSz, 4);
     };
 
     // case 1
@@ -172,7 +172,7 @@ TEST(IPCCall_Tests, IPCCall_deserialize)
     {
         memset(buffer, 0, sizeof(buffer));
 
-        uint16_t oversized = IPCCall::MAX_ARGS_SZ + 1u;
+        uint32_t oversized = IPCCall::MAX_ARGS_SZ + 1u;
         writeRaw(1, 2, 3, 4, oversized, 0);
 
         IPCCall result;
@@ -190,13 +190,13 @@ TEST(IPCCall_Tests, IPCCall_roundtrip)
 {
     uint8_t buffer[32];
 
-    IPCCall src {0x5566778899aabbccull, 0x1122, 0x3344, 0xddee, 0x01f0};
+    IPCCall src {0x5566778899aabbccull, 0x1122, 0x3344, 0xddee, 0x0100};
     uint64_t written = src.serialize(buffer);
 
     IPCCall dst;
     dst.deserialize(buffer, 0);
 
-    EXPECT_EQ(written, 6 + sizeof(uint64_t) + sizeof(uint16_t));
+    EXPECT_EQ(written, uint64_t(IPCCall::RECORD_HEAD_SZ));
     EXPECT_EQ(dst.m_method_id, src.m_method_id);
     EXPECT_EQ(dst.m_client_id, src.m_client_id);
     EXPECT_EQ(dst.m_call_id, src.m_call_id);
@@ -209,15 +209,16 @@ TEST(IPCCall_Tests, IPCCall_deserialize_does_not_touch_outside)
     uint8_t buffer[64];
     memset(buffer, 0xcd, sizeof(buffer));
 
-    uint64_t offset = 10;
-    uint16_t m = 1, c = 2, cb = 4, sz = 5;
+    uint32_t offset = 10;
+    uint16_t m = 1, c = 2, cb = 4;
+    uint32_t sz = 5;
     uint64_t id = 3;
 
     memcpy(buffer + offset + 0, &id, 8);
     memcpy(buffer + offset + 8, &m, 2);
     memcpy(buffer + offset + 10, &c, 2);
     memcpy(buffer + offset + 12, &cb, 2);
-    memcpy(buffer + offset + 14, &sz, 2);
+    memcpy(buffer + offset + 14, &sz, 4);
 
     IPCCall dst;
     dst.deserialize(buffer, offset);
@@ -239,9 +240,9 @@ TEST(IPCCall_Tests, IPCCall_stream_layout)
     off += b.serialize(buffer + off);
 
     IPCCall ra, rb;
-    uint64_t readOff = 0;
+    uint32_t readOff = 0;
     ra.deserialize(buffer, readOff);
-    readOff += 4 + 8 + 2 + 2;
+    readOff += IPCCall::RECORD_HEAD_SZ;
     rb.deserialize(buffer, readOff);
 
     EXPECT_EQ(ra.m_method_id, a.m_method_id);
@@ -260,17 +261,18 @@ TEST(IPCCall_Tests, IPCCall_head_size_contract)
     IPCCall call {1, 2, 3, 4, 5};
     uint64_t written = call.serialize(buffer);
 
-    EXPECT_EQ(written, IPCCall::HEAD_SZ + 2u);
+    static_assert(IPCCall::RECORD_HEAD_SZ == IPCCall::HEAD_SZ + 4u);
+    EXPECT_EQ(written, uint64_t(IPCCall::RECORD_HEAD_SZ));
 
-    EXPECT_EQ(buffer[IPCCall::HEAD_SZ + 2u], 0);
+    EXPECT_EQ(buffer[IPCCall::RECORD_HEAD_SZ], 0);
 }
 
 TEST(IPCCall_Tests, IPCCall_little_endian_layout)
 {
-    uint8_t buffer[IPCCall::HEAD_SZ + 2u];
+    uint8_t buffer[IPCCall::RECORD_HEAD_SZ];
     memset(buffer, 0, sizeof(buffer));
 
-    IPCCall call {0x5566778899aabbccull, 0xddee, 0x1122, 0x3344, 0xff00};
+    IPCCall call {0x5566778899aabbccull, 0xddee, 0x1122, 0x3344, 0x0a0b0c0d};
     call.serialize(buffer);
 
     // callId = 0x5566778899aabbcc → cc bb aa 99 88 77 66 55
@@ -295,15 +297,17 @@ TEST(IPCCall_Tests, IPCCall_little_endian_layout)
     EXPECT_EQ(buffer[12], 0x44);
     EXPECT_EQ(buffer[13], 0x33);
 
-    // callSz = 0xff00 → 00 ff
-    EXPECT_EQ(buffer[14], 0x00);
-    EXPECT_EQ(buffer[15], 0xff);
+    // callSz = 0x0a0b0c0d → 0d 0c 0b 0a
+    EXPECT_EQ(buffer[14], 0x0d);
+    EXPECT_EQ(buffer[15], 0x0c);
+    EXPECT_EQ(buffer[16], 0x0b);
+    EXPECT_EQ(buffer[17], 0x0a);
 }
 
 TEST(IPCCall_Tests, performance)
 {
     constexpr int N = 5'000'000;
-    constexpr size_t kSize = 4 + sizeof(size_t) + sizeof(uint16_t);
+    constexpr size_t kSize = IPCCall::RECORD_HEAD_SZ;
 
     alignas(64) uint8_t buffer[kSize * 64] {};
 

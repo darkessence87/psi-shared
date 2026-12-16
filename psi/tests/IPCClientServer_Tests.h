@@ -179,6 +179,12 @@ public:
     {
     }
 
+    /// The server thread calls the handlers below: it stops before this object goes.
+    ~TestServer() override
+    {
+        stop();
+    }
+
     TestServer &server() override
     {
         return *this;

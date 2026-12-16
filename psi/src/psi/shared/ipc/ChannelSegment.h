@@ -4,6 +4,7 @@
 #include <string>
 
 #include "psi/shared/i_sm_managers.h"
+#include "psi/shared/ipc/Namespace.h"
 #include "psi/shared/ipc/SignalNames.h"
 #include "psi/shared/ipc_config.h"
 
@@ -20,7 +21,9 @@ struct Segment {
  *
  * A new segment is zero-filled by the system, which is the valid initial state of a
  * ChannelSpace: nothing is written here. One mapping per process and segment.
+ *
+ * @param serviceKey see detail::serviceKey().
  */
-Segment openSegment(const std::string &service, uint16_t slot);
+Segment openSegment(const std::string &serviceKey, uint16_t slot);
 
 } // namespace psi::ipc::detail

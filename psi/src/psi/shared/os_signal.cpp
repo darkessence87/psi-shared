@@ -81,15 +81,27 @@ bool Signal::wait(std::chrono::milliseconds timeout)
 #else
     auto *sem = static_cast<sem_t *>(m_handle);
 
+    // The monotonic clock where the system has sem_clockwait() (glibc 2.30): a wall clock that is
+    // set back while a reader sleeps would stretch its sleep by as much, and with it the time
+    // limits of the calls the reader watches.
+#if defined(__GLIBC__) && defined(__GLIBC_PREREQ) && __GLIBC_PREREQ(2, 30)
+    constexpr clockid_t WAIT_CLOCK = CLOCK_MONOTONIC;
+#else
+    constexpr clockid_t WAIT_CLOCK = CLOCK_REALTIME;
+#endif
     timespec deadline {};
-    clock_gettime(CLOCK_REALTIME, &deadline);
+    clock_gettime(WAIT_CLOCK, &deadline);
     const auto ns = deadline.tv_nsec + static_cast<long>(timeout.count() % 1000) * 1000000L;
     deadline.tv_sec += static_cast<time_t>(timeout.count() / 1000) + ns / 1000000000L;
     deadline.tv_nsec = ns % 1000000000L;
 
     int rc = 0;
     do {
+#if defined(__GLIBC__) && defined(__GLIBC_PREREQ) && __GLIBC_PREREQ(2, 30)
+        rc = sem_clockwait(sem, WAIT_CLOCK, &deadline);
+#else
         rc = sem_timedwait(sem, &deadline);
+#endif
     } while (rc == -1 && errno == EINTR);
 
     if (rc != 0) {

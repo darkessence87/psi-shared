@@ -214,6 +214,9 @@ private:
             flock(mapFile.id, LOCK_SH | LOCK_NB); // attached (see releaseIfUnused())
             // load shared object into memory space
             mapFile.handle = mmap(NULL, MAX_OBJECT_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, mapFile.id, 0);
+            if (mapFile.handle == MAP_FAILED) {
+                mapFile.handle = nullptr; // reported by the caller
+            }
             return mapFile;
         }
 #endif
@@ -265,6 +268,9 @@ private:
         // load shared object into memory space
 #ifdef __linux__
         mapFile.handle = mmap(NULL, MAX_OBJECT_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, mapFile.id, 0);
+        if (mapFile.handle == MAP_FAILED) {
+            mapFile.handle = nullptr; // reported by the caller
+        }
 #endif
 
 #ifdef _WIN32
