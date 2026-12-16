@@ -1,6 +1,8 @@
 #pragma once
 
 #include <functional>
+#include <iostream>
+#include <string>
 #include <type_traits>
 
 #include "psi/shared/ipc/TemplateHelpers.h"
@@ -131,6 +133,18 @@ private:
         return CallbackT {[onResult = std::move(cb)](uint16_t error_code, const std::string &error_msg, auto... args_) {
             constexpr size_t DATA_SIZE = psi::ipc::IPCConfig::User_CallbackSpace::DATA_SIZE;
             uint8_t data[DATA_SIZE]; // only the first n bytes are written and sent
+
+            // A result that does not fit fails the call instead of overflowing the buffer.
+            const size_t needed = CallbackT::serializedSize(error_code, error_msg, args_...);
+            if (needed > DATA_SIZE) {
+                const std::string tooBig = "Result is too big: " + std::to_string(needed) + " bytes, the limit is "
+                                           + std::to_string(DATA_SIZE) + " bytes";
+                std::cerr << "[IServerIPC] " << tooBig << "; the call is failed" << std::endl;
+                const auto n = CallbackT::serialize(data, IPCError::InvalidPayload, tooBig, args_...);
+                onResult(data, n);
+                return;
+            }
+
             const auto n = CallbackT::serialize(data, error_code, error_msg, args_...);
             onResult(data, n);
         }};

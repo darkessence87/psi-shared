@@ -47,3 +47,13 @@ template class sm_manager_impl<ipc::EventSpace_C_32>;
 template class sm_manager_impl<ipc::EventSpace_C_64>;
 
 } // namespace psi
+
+#include "psi/shared/ipc_config.h"
+
+namespace psi {
+
+// ChannelSpace
+template class sm_object_impl<ipc::IPCChannelSpace>;
+template class sm_manager_impl<ipc::IPCChannelSpace>;
+
+} // namespace psi

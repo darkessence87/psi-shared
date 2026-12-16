@@ -135,7 +135,8 @@ TEST(IPCClientServer_Tests, callbacks_call_BigArgs)
         std::vector<uint64_t> arg2 = {123, 234, 345};
 
         EXPECT_CALL(test_fn, 1)
-            .WithArgContains(1, "call arguments are too big (3033)");
+            // 1 + (8 + 3000) + (8 + 3 * 8): the vector counts with its elements
+            .WithArgContains(1, "call arguments are too big (3041 bytes");
         client.call_Args_VoidCb(arg0, arg1, arg2, test_fn->fn());
     });
 }
@@ -275,24 +276,24 @@ bool waitFor(Pred pred, int timeoutMs = 2000)
 }
 } // namespace
 
-// EventSpace has a fixed number of client slots (16 by default). A destroyed client must give its
-// slot back, otherwise clients after the 16th never receive events (and on Linux the leak even
-// survives the process, as the shared memory is never removed).
-TEST(IPCClientServer_Tests, more_clients_than_event_slots_over_time_all_receive_events)
+// A service has a fixed number of client channels (32 by default). A destroyed client must give
+// its channel back, otherwise the clients after the 32nd cannot connect (and on Linux the leak
+// even survives the process, as the shared memory is never removed).
+TEST(IPCClientServer_Tests, more_clients_than_channels_over_time_all_connect_and_receive_events)
 {
     TestServer server;
     server.run();
 
-    constexpr int CLIENTS = 3 * psi::ipc::IPCConfig::User_EventSpace::CLIENTS_SIZE;
+    constexpr int CLIENTS = 3 * psi::ipc::IPCChannelSpace::CHANNELS_SIZE;
 
-    // Clients that never subscribe still take an event slot in their constructor.
+    // Every client takes a channel in its constructor.
     for (int i = 0; i < CLIENTS; ++i) {
         TestClient client;
-        client.connect();
+        EXPECT_TRUE(client.connect());
     }
 
     TestClient client;
-    client.connect();
+    EXPECT_TRUE(client.connect());
     std::atomic<int> received {0};
     auto sub = client.voidEvent().subscribe([&received]() { ++received; });
     EXPECT_TRUE(sub != nullptr);
@@ -466,41 +467,20 @@ TEST(IPCClientServer_Tests, late_response_of_timed_out_call_does_not_reach_the_n
 }
 
 namespace {
-// One service for all clients without a server. Every service costs ~10 MB of shared memory,
-// which on Linux is never removed: a service per test filled Docker's 64 MB /dev/shm (SIGBUS).
-const std::string LONELY_SERVICE = "LonelyService";
-
-/// Overwrites the service's call queue and callback slots with empty ones.
-template <typename C>
-void reset_space(const std::string &service)
+/// A service of its own for every client without a server: what such a client sends stays queued
+/// for good, so the next test must not find it. (Memory is taken only for what is really written.)
+std::string lonelyService()
 {
-    auto mgr = psi::i_sm_managers::create<C>(service);
-    auto fresh = std::make_unique<C>();
-    if (!mgr->isShared()) {
-        mgr->loadToShared(fresh.get(), sizeof(C));
-        return;
-    }
-    mgr->loadFromShared();
-    auto obj = std::dynamic_pointer_cast<psi::i_typed_sm_manager<C>>(mgr)->getSharedMemory();
-    obj->lock();
-    obj->write(fresh.get());
-    obj->unlock();
+    static std::atomic<int> s_counter {0};
+    return "LonelyService" + std::to_string(++s_counter);
 }
 
-struct FreshLonelyService {
-    FreshLonelyService()
-    {
-        reset_space<psi::ipc::IPCConfig::User_CallSpace>(LONELY_SERVICE);
-        reset_space<psi::ipc::IPCConfig::User_CallbackSpace>(LONELY_SERVICE);
-    }
-};
-
 /// A client of a service without a server, starting from an empty queue: what it sends stays queued.
-class LonelyClient : private FreshLonelyService, public psi::ipc::client::IClientIPC
+class LonelyClient : public psi::ipc::client::IClientIPC
 {
 public:
     LonelyClient()
-        : psi::ipc::client::IClientIPC(LONELY_SERVICE, nullptr)
+        : psi::ipc::client::IClientIPC(lonelyService(), nullptr)
     {
     }
 
@@ -546,7 +526,7 @@ TEST(IPCClientServer_Tests, call_with_full_queue_fails_at_once)
     LonelyClient client;
     client.connect();
 
-    // Nobody reads the queue: fill it (512 KB by default). The calls that no longer fit are only logged.
+    // Nobody reads the queue: fill it (64 KB by default). The calls that no longer fit are only logged.
     client.fill_queue();
 
     // A call with a callback is failed at once, not after its timeout...
@@ -582,7 +562,7 @@ TEST(IPCClientServer_Tests, call_fails_when_no_callback_slot_is_free)
     LonelyClient client;
     client.connect();
 
-    // Every callback slot taken by calls that are never answered.
+    // As many calls waiting for their result as a client may have, none of them ever answered.
     for (uint16_t i = 0; i < psi::ipc::IPCConfig::User_CallbackSpace::QUEUE_SIZE; ++i) {
         client.cb_call(ITest::VoidCb([](uint16_t, std::string) {}), 60000);
     }
@@ -702,7 +682,7 @@ TEST(IPCClientServer_Tests, call_with_return_throws_on_failure)
     {
     public:
         ReturnClient()
-            : psi::ipc::client::IClientIPC(LONELY_SERVICE, nullptr)
+            : psi::ipc::client::IClientIPC(lonelyService(), nullptr)
         {
         }
 
@@ -710,17 +690,25 @@ TEST(IPCClientServer_Tests, call_with_return_throws_on_failure)
         {
             return callServerWithReturn<std::string>(psi::ipc::client::CallStruct<>(ITest::CMD_A));
         }
+
+        /// Fills this client's call queue (nobody reads it), down to the smallest call.
+        void fill_queue()
+        {
+            const std::string payload(400, 'p');
+            for (int i = 0; i < 2000; ++i) {
+                INVOKE_SERVER_FN(ITest::CMD_4, 0.0, true, payload, int8_t(0));
+            }
+            for (int i = 0; i < 100; ++i) {
+                INVOKE_SERVER_FN(ITest::CMD_1);
+            }
+        }
     };
 
     // It always waits up to 10 s for an answer, so fail it at once with a full queue instead.
     ReturnClient client;
     client.connect();
     bool thrown = false;
-    {
-        LonelyClient filler;
-        filler.connect();
-        filler.fill_queue();
-    }
+    client.fill_queue();
     try {
         client.call();
     } catch (const std::runtime_error &e) {
@@ -788,7 +776,7 @@ TEST(IPCClientServer_Tests, blocked_call_with_return_throws_on_disconnect)
     {
     public:
         ReturnClient()
-            : psi::ipc::client::IClientIPC(LONELY_SERVICE, nullptr)
+            : psi::ipc::client::IClientIPC(lonelyService(), nullptr)
         {
         }
 
@@ -798,7 +786,6 @@ TEST(IPCClientServer_Tests, blocked_call_with_return_throws_on_disconnect)
         }
     };
 
-    { LonelyClient reset; } // empty queue and slots
     ReturnClient client;
     client.connect();
 

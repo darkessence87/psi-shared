@@ -1,68 +1,71 @@
 #pragma once
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <future>
+#include <iostream>
 #include <list>
+#include <memory>
+#include <mutex>
+#include <optional>
 
 #include "psi/comm/Attribute.h"
 #include "psi/comm/SafeCaller.h"
-#include "psi/shared/i_sm_managers.h"
 #include "psi/shared/ipc/IPCCall.h"
 #include "psi/shared/ipc/IPCCallback.h"
-#include "psi/shared/ipc/SignalNames.h"
 #include "psi/shared/ipc/TemplateHelpers.h"
 #include "psi/shared/ipc/protocol/Deserializer.h"
 #include "psi/shared/ipc/protocol/Serializer.h"
-#include "psi/shared/ipc/space/CallSpace.h"
-#include "psi/shared/ipc/space/CallbackSpace.h"
-#include "psi/shared/ipc/space/EventSpace.h"
-#include "psi/shared/ipc/SignalPtr.h"
 #include "psi/thread/ILoop.h"
 
 #include "psi/shared/ipc_config.h"
 
 #include "Types.h"
 
-namespace psi {
-class ProcessLease;
-}
-
 namespace psi::ipc::client {
 
-template <typename C>
-using SharedMemoryPtr = std::shared_ptr<i_sm_object<C>>;
-
+/**
+ * @brief Client side of an IPC service.
+ *
+ * A client owns one channel of the service (see ChannelSpace): rings of its own for its calls,
+ * their results and the events sent to it. Nothing on the way of a call is shared with other
+ * clients, so clients do not slow each other down.
+ *
+ * A service may be served by several server processes at once. The client finds them by itself,
+ * also the ones that start later, and spreads its calls over them in turn; each call is answered
+ * by the server that got it. Calls made while no server is running wait for the first one.
+ */
 class IClientIPC
 {
 public:
     using IsServerAvailableAttribute = comm::Attribute<bool>;
 
-    IClientIPC(const std::string &name, std::shared_ptr<psi::thread::ILoop> loop)
-        : m_loop(loop)
-        , m_guard(this)
-        , m_serviceName(name)
-        , m_callMemory(connectToService<IPCConfig::User_CallSpace>(name))
-        , m_cbMemory(connectToService<IPCConfig::User_CallbackSpace>(name))
-        , m_evMemory(connectToService<IPCConfig::User_EventSpace>(name))
-        , m_callSignal(makeSignal(signal_name::call(name)))
-    {
-        if (!m_evClientId.has_value()) {
-            m_evClientId = registerEventSlot();
-        }
-        if (m_evClientId.has_value()) {
-            m_evSignal = makeSignal(signal_name::event(m_serviceName, m_evClientId.value()));
-        }
-
-        readConnectionData();
-    }
+    /// @param configId leave it out: it tells the library which configuration the program was built for.
+    IClientIPC(const std::string &name,
+               std::shared_ptr<psi::thread::ILoop> loop,
+               uint64_t configId = detail::configId());
 
     virtual ~IClientIPC();
 
+    /// @return false if the service has no free channel (all are used by live clients).
     bool connect();
     void disconnect();
 
+    /// true while at least one server of the service is running.
     IsServerAvailableAttribute::Interface &isServerAvailableAttribute();
+
+    /**
+     * @brief How long the reader thread stays awake after the last result or event before it sleeps.
+     *
+     * Default: 50 microseconds. While results or events keep coming at least that often, they are
+     * taken without the system calls of sleeping and waking, at the price of a busy core for that
+     * long after each of them. The time grows by itself, up to 20 times @p spin, while the reader
+     * is woken right after falling asleep, and shrinks back when messages get rare.
+     * 0 = sleep at once (lowest CPU use, several microseconds more per result when they come one
+     * at a time). An idle client sleeps in either case.
+     */
+    void setIdleSpin(std::chrono::microseconds spin);
 
     template <typename... A>
     void INVOKE_SERVER_FN(uint16_t methodId, A &&...args)
@@ -80,15 +83,15 @@ protected:
     template <typename... A>
     void callServer(CallStruct<A...> args, int timeout = 10000)
     {
-        ++m_callId;
+        const uint64_t callId = ++m_callId;
 
         using ArgsTuple = decltype(args.args);
         constexpr size_t N = std::tuple_size_v<ArgsTuple>;
 
         // case 1: no args, no callback = empty call
         if constexpr (N == 0) {
-            if (!pushCallWithNoArgs(args.methodId, m_callId, 0)) {
-                reportQueueFull(args.methodId);
+            if (!pushCall(std::tuple<> {}, args.methodId, callId)) {
+                reportNotSent(args.methodId, callId);
             }
         } else {
             using Last = std::tuple_element_t<N - 1, ArgsTuple>;
@@ -96,19 +99,13 @@ protected:
 
             // case 2: args, no callback
             if constexpr (!has_cb) {
-                uint16_t args_sz = 0;
+                size_t args_sz = 0;
                 if (!validateCall(args.args, args_sz)) {
-                    fprintf(stderr,
-                            "Could not process methodId: %u, clientId: %u, callId: %zu as call arguments are too big "
-                            "(%u)!\n",
-                            args.methodId,
-                            m_clientId,
-                            m_callId,
-                            args_sz);
+                    std::cerr << tooBigMessage(args.methodId, callId, args_sz) << std::endl;
                     return;
                 }
-                if (!pushCallWithArgs(args.args, args.methodId, m_callId, 0)) {
-                    reportQueueFull(args.methodId);
+                if (!pushCall(args.args, args.methodId, callId)) {
+                    reportNotSent(args.methodId, callId);
                 }
             } else {
                 using CallbackT = std::decay_t<std::tuple_element_t<N - 1, ArgsTuple>>;
@@ -116,44 +113,33 @@ protected:
 
                 // case 3: no args, callback
                 if constexpr (N == 1) {
-                    auto cbIndex = pushCb(args.methodId, m_callId, CallbackT(cb), timeout);
-                    if (!cbIndex.has_value()) {
-                        const auto error = std::format("Not enough space for callback processing, callId: {}", m_callId);
-                        std::cout << error << std::endl;
-                        cb.fail(IPCError::TransportFailure, error);
+                    if (!pushCb(args.methodId, callId, CallbackT(cb), timeout)) {
+                        cb.fail(IPCError::TransportFailure, reportNoCallbackSpace(callId));
                         return;
                     }
-                    if (!pushCallWithNoArgs(args.methodId, m_callId, cbIndex.value())) {
-                        cancelCb(cbIndex.value());
-                        cb.fail(IPCError::TransportFailure, reportQueueFull(args.methodId));
+                    if (!pushCall(std::tuple<> {}, args.methodId, callId)) {
+                        cancelPending(callId);
+                        cb.fail(IPCError::TransportFailure, reportNotSent(args.methodId, callId));
                     }
                 } else {
                     // case 4: args, callback
                     auto argsWithoutCb = tuple_pop_back(args.args);
 
-                    uint16_t args_sz = 0;
+                    size_t args_sz = 0;
                     if (!validateCall(argsWithoutCb, args_sz)) {
-                        const auto error = std::format("Could not process methodId: {}, clientId: {}, callId: {} as "
-                                                       "call arguments are too big ({})!",
-                                                       args.methodId,
-                                                       m_clientId,
-                                                       m_callId,
-                                                       args_sz);
+                        const auto error = tooBigMessage(args.methodId, callId, args_sz);
                         std::cout << error << std::endl;
                         cb.fail(IPCError::InvalidPayload, error);
                         return;
                     }
-                    
-                    auto cbIndex = pushCb(args.methodId, m_callId, CallbackT(cb), timeout);
-                    if (!cbIndex.has_value()) {
-                        const auto error = std::format("Not enough space for callback processing, callId: {}", m_callId);
-                        std::cout << error << std::endl;
-                        cb.fail(IPCError::TransportFailure, error);
+
+                    if (!pushCb(args.methodId, callId, CallbackT(cb), timeout)) {
+                        cb.fail(IPCError::TransportFailure, reportNoCallbackSpace(callId));
                         return;
                     }
-                    if (!pushCallWithArgs(argsWithoutCb, args.methodId, m_callId, cbIndex.value())) {
-                        cancelCb(cbIndex.value());
-                        cb.fail(IPCError::TransportFailure, reportQueueFull(args.methodId));
+                    if (!pushCall(argsWithoutCb, args.methodId, callId)) {
+                        cancelPending(callId);
+                        cb.fail(IPCError::TransportFailure, reportNotSent(args.methodId, callId));
                     }
                 }
             }
@@ -183,16 +169,13 @@ protected:
 
     /**
      * @brief Add a listener for @p event_id.
-     * @return Listener id for removeEventListener(), or nullopt if no event slot is free.
+     * @return Listener id for removeEventListener(), or nullopt if the client has no channel.
      */
     template <typename... Args>
     std::optional<uint64_t> subscribeToEventUpdates(uint16_t event_id, std::function<void(Args...)> onNotify)
     {
-        if (!m_evClientId.has_value()) {
-            m_evClientId = registerEventSlot();
-
-            if (!m_evClientId.has_value())
-                return std::nullopt;
+        if (!m_hasChannel) {
+            return std::nullopt;
         }
 
         auto event_info = std::make_shared<EventInfo>();
@@ -217,137 +200,76 @@ protected:
         };
 
         std::unique_lock<std::mutex> lock(m_evListeners->mtx);
-        if (!m_evSignal) {
-            m_evSignal = makeSignal(signal_name::event(m_serviceName, m_evClientId.value()));
-        }
         const uint64_t listenerId = ++m_evListeners->lastId;
         event_info->listener_id = listenerId;
         m_evListeners->items.emplace_back(std::move(event_info));
-        m_conditionEvData.notify_one();
+        // Before this returns the servers know that the client wants the event.
+        publishEventMask();
 
         return listenerId;
     }
 
-    /// @brief Remove one listener; other listeners and the client's event slot stay.
+    /// @brief Remove one listener; the client's other listeners stay.
     void removeEventListener(uint64_t listenerId);
 
 private:
-    /**
-     * @brief Claim a free event slot in EventSpace, together with its lease.
-     *
-     * A slot is free when nobody holds its lease: never used, given back, or left registered by
-     * a client that is gone (killed, or exited without running its destructor).
-     */
-    std::optional<uint16_t> registerEventSlot();
+    /// A call that waits for its result.
+    struct PendingCall final {
+        uint16_t methodId = 0;
+        int timeoutMs = 0;
+        std::chrono::steady_clock::time_point deadline;
+        /// The result arrived (it may still carry an error from the server).
+        std::function<void(uint8_t *)> onData;
+        /// No result: the call timed out or the client disconnected.
+        std::function<void(uint16_t, const std::string &)> onFail;
+    };
 
-private:
-    template <typename C>
-    std::shared_ptr<i_sm_object<C>> get_sm_object(const std::shared_ptr<i_sm_manager> &base)
+    /// Serializes the call and hands it to a server.
+    /// @return false if it could not be queued (the server does not keep up, or no channel).
+    template <typename... T>
+    bool pushCall(const std::tuple<T...> &call_args, uint16_t methodId, uint64_t callId)
     {
-        auto typed = std::dynamic_pointer_cast<i_typed_sm_manager<C>>(base);
-        return typed ? typed->getSharedMemory() : nullptr;
-    }
-
-    template <typename C>
-    SharedMemoryPtr<C> connectToService(const std::string &name)
-    {
-        auto mem = i_sm_managers::create<C>(name);
-
-        if (mem->isShared()) {
-            std::cout << "[IClientIPC] Connected to existing service [" << mem->name() << "]" << std::endl;
-            mem->loadFromShared();
+        uint8_t serialized[MAX_CALL_SZ]; // only the bytes written below are sent
+        IPCCallT<MAX_CALL_SZ> callInfo {callId, methodId, m_clientId, m_generation, 0u};
+        uint32_t sz = 0;
+        if constexpr (sizeof...(T) == 0) {
+            sz = callInfo.serialize(serialized);
         } else {
-            auto space = std::make_unique<C>();
-            mem->loadToShared(space.get(), sizeof(C));
-            std::cout << "[IClientIPC] Connected to new service [" << mem->name() << "]" << std::endl;
+            sz = callInfo.serialize_with_args(serialized, call_args);
         }
-
-        return get_sm_object<C>(mem);
+        return sendCall(serialized, sz);
     }
 
-    /// @return false if the call queue is full (the server does not keep up): the call is not sent.
-    bool pushCallWithNoArgs(uint16_t methodId, uint64_t callId, uint16_t cbIndex)
-    {
-        uint8_t serializedCall[MAX_CALL_SZ] = {'\0'};
-        IPCCallT<MAX_CALL_SZ> callInfo {callId, methodId, m_clientId, cbIndex, 0u};
-        const auto n = callInfo.serialize(serializedCall);
-        m_callMemory->lock();
-        const bool pushed = m_callMemory->read()->push(serializedCall, n);
-        m_callMemory->unlock();
-        notifySignal(m_callSignal.get());
-        return pushed;
-    }
-
-    /// Logs a call that could not be queued; returns the message.
-    std::string reportQueueFull(uint16_t methodId) const
-    {
-        auto error = std::format("Call queue is full, call is not sent: methodId: {}, clientId: {}, callId: {}",
-                                 methodId,
-                                 m_clientId,
-                                 m_callId);
-        std::cerr << error << std::endl;
-        return error;
-    }
-
-    /// Withdraws a callback registered by pushCb() whose call could not be sent.
-    void cancelCb(uint16_t cbIndex);
-
+    /// @return false if the serialized arguments do not fit into one call; @p args_sz is their size.
     template <typename... A>
-    bool validateCall(const std::tuple<A...> &call_args, uint16_t& args_sz)
+    bool validateCall(const std::tuple<A...> &call_args, size_t &args_sz)
     {
         args_sz = 0;
         fnPerTuple(
             [&](const auto &arg) -> int {
-                args_sz += serializer::sizeOfArgs(arg);
+                args_sz += serializer::serializedSize(arg);
                 return 1;
             },
             call_args);
 
-        if (args_sz > MAX_CALL_SZ - IPCCall::HEAD_SZ) {
-            return false;
-        }
-
-        return true;
+        return args_sz <= IPCCallT<MAX_CALL_SZ>::MAX_ARGS_SZ;
     }
 
-    /// @return false if the call queue is full (the server does not keep up): the call is not sent.
-    template <typename... A>
-    bool pushCallWithArgs(const std::tuple<A...> &call_args, uint16_t method_id, size_t call_id, uint16_t cb_index)
-    {
-        uint8_t serialized_call[MAX_CALL_SZ] = {};
-
-        IPCCallT<MAX_CALL_SZ> call_info {call_id, method_id, m_clientId, cb_index};
-        uint32_t serialized_sz = call_info.serialize_with_args(serialized_call, call_args);
-
-        m_callMemory->lock();
-        const bool pushed = m_callMemory->read()->push(serialized_call, serialized_sz);
-        m_callMemory->unlock();
-        notifySignal(m_callSignal.get());
-        return pushed;
-    }
-
-    template <typename CallbackT, typename = std::enable_if_t<is_ipc_callback_v<std::decay_t<CallbackT>>>>
-    std::optional<uint16_t> pushCb(uint16_t methodId, size_t callId, CallbackT &&cb, int timeout)
+    /// Registers the callback of call @p callId.
+    /// @return false if too many calls of this client already wait for their result.
+    template <typename CallbackT>
+    bool pushCb(uint16_t methodId, uint64_t callId, CallbackT &&cb, int timeout)
         requires is_ipc_callback_v<std::decay_t<CallbackT>>
     {
         using CallbackType = std::decay_t<CallbackT>;
 
-        m_cbMemory->lock();
-        const auto cbIndex = m_cbMemory->read()->pushCallback(m_clientId, callId);
-        m_cbMemory->unlock();
-
-        if (!cbIndex.has_value()) {
-            return cbIndex;
-        }
-
-        CallbackInfo cbInfo;
-        cbInfo.timeout = std::chrono::high_resolution_clock().now() + std::chrono::milliseconds(timeout);
-        cbInfo.timeoutMs = timeout;
-        cbInfo.cbIndex = cbIndex.value();
-        cbInfo.callInfo = std::format("methodId: {}, clientId: {}, callId: {}", methodId, m_clientId, callId);
+        PendingCall call;
+        call.methodId = methodId;
+        call.timeoutMs = timeout;
+        call.deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout);
         // Neither function refers to the client: they may run on the loop after it is gone.
-        cbInfo.onFail = [cb_ = cb](uint16_t error_code, const std::string &error_msg) { cb_.fail(error_code, error_msg); };
-        cbInfo.onData = [cb_ = std::move(cb)](uint8_t *data) {
+        call.onFail = [cb_ = cb](uint16_t error_code, const std::string &error_msg) { cb_.fail(error_code, error_msg); };
+        call.onData = [cb_ = std::move(cb)](uint8_t *data) {
             uint16_t error_code = 0;
             std::string error_msg;
             typename CallbackType::ArgsTuple args;
@@ -361,17 +283,36 @@ private:
             std::apply([&](auto &&...args_) { cb_.success(args_...); }, args);
         };
 
-        std::unique_lock<std::mutex> lock(m_mtxCbData);
-        m_cbDataSubs.emplace_back(std::make_unique<CallbackInfo>(cbInfo));
-        m_conditionCbData.notify_one();
-
-        return cbIndex;
+        return addPending(callId, std::move(call));
     }
 
-    void updateConnectionStatus();
+    bool sendCall(const uint8_t *call, uint32_t sz);
+    bool addPending(uint64_t callId, PendingCall &&call);
+    /// Withdraws a callback registered by pushCb() whose call could not be sent.
+    void cancelPending(uint64_t callId);
 
-    void readCbData();
-    void readEvData();
+    /// Each logs why a call was not made and returns the message.
+    std::string reportNotSent(uint16_t methodId, uint64_t callId) const;
+    std::string reportNoCallbackSpace(uint64_t callId) const;
+    std::string tooBigMessage(uint16_t methodId, uint64_t callId, size_t argsSz) const;
+
+    /// Tells the servers which events this client listens to. Call with m_evListeners->mtx held.
+    void publishEventMask();
+
+    bool claimChannel();
+    bool attachServer(uint16_t slot);
+    /// Looks which server slots are alive, attaches to new ones, updates the availability.
+    void refreshServers();
+
+    void readData();
+    void takeResults(uint8_t *data, uint32_t sz);
+    void takeEvents(const uint8_t *data, uint32_t sz);
+    /// Fails the calls whose time is up. @return how long the reader may sleep now.
+    std::chrono::milliseconds failTimedOutCalls();
+    /// Fails every call still waiting for its result (the client is disconnecting).
+    void failPendingCalls();
+    void run(std::function<void()> &&task);
+
     void readConnectionData();
 
 private:
@@ -379,54 +320,20 @@ private:
     comm::SafeCaller m_guard;
     std::atomic<bool> m_isActive = false;
     std::atomic<bool> m_isTrackingConnection = false;
+    /// The client's channel number (meaningless while m_hasChannel is false).
     uint16_t m_clientId = 0;
-    size_t m_callId = 0;
+    /// Low bits of the channel's generation: tells this client's results from its predecessor's.
+    uint16_t m_generation = 0;
+    bool m_hasChannel = false;
+    std::atomic<uint64_t> m_callId = 0;
     const std::string m_serviceName;
 
     static constexpr uint16_t MAX_CALL_SZ = IPCConfig::User_CallSpace::CALL_SZ;
-    static constexpr uint16_t MAX_EVENT_SZ = IPCConfig::User_EventSpace::EVENT_SZ;
-    SharedMemoryPtr<IPCConfig::User_CallSpace> m_callMemory;
-    SharedMemoryPtr<IPCConfig::User_CallbackSpace> m_cbMemory;
-    SharedMemoryPtr<IPCConfig::User_EventSpace> m_evMemory;
-
-    /// @brief Set after pushing a call, wakes the server thread.
-    SignalPtr m_callSignal;
-    /// @brief Set by the server when a call result for this client is ready (created in connect()).
-    SignalPtr m_cbSignal;
-    /// @brief Set by the server when an event is pushed to this client's ring; guarded by m_evListeners->mtx.
-    SignalPtr m_evSignal;
-
-    std::thread m_cbDataThread;
-    std::thread m_evDataThread;
-    std::thread m_connectionDataThread;
-
-    std::mutex m_mtxCbData;
-    std::mutex m_mtxConnection;
-
-    std::condition_variable m_conditionCbData;
-    std::condition_variable m_conditionEvData;
-    std::condition_variable m_conditionConnection;
 
     IsServerAvailableAttribute m_isServerAvailableAttribute;
 
-    struct CallbackInfo final {
-        uint16_t cbIndex = 0;
-        std::chrono::time_point<std::chrono::high_resolution_clock> timeout;
-        int timeoutMs = 0;
-        /// "methodId: .., clientId: .., callId: .." for error messages.
-        std::string callInfo;
-        /// The result arrived (it may still carry an error from the server).
-        std::function<void(uint8_t *)> onData;
-        /// No result: the call timed out or the client disconnected.
-        std::function<void(uint16_t, const std::string &)> onFail;
-    };
-
-    /// Fails every call still waiting for its result (the client is disconnecting).
-    void failPendingCalls();
-    std::list<std::unique_ptr<CallbackInfo>> m_cbDataSubs;
-
     struct EventInfo final {
-        using EventFn = std::function<void(uint8_t *, size_t)>;
+        using EventFn = std::function<void(const uint8_t *, uint16_t)>;
         uint64_t listener_id = 0;
         uint16_t event_id = 0;
         EventFn event_fn;
@@ -441,11 +348,13 @@ private:
      * client finds it gone and touches nothing, instead of using the destroyed client.
      */
     struct EventListeners final {
-        /// @brief Guards everything here; also the mutex of m_conditionEvData waits and of m_evSignal.
+        /// @brief Guards items and lastId.
         std::mutex mtx;
         /// @brief Shared with queued deliveries, so removing a listener never frees one in use.
         std::list<std::shared_ptr<EventInfo>> items;
         uint64_t lastId = 0;
+        /// @brief Counts removals: the client's reader then publishes the smaller event mask.
+        std::atomic<uint64_t> removals = 0;
 
         void remove(uint64_t listenerId)
         {
@@ -454,16 +363,27 @@ private:
                 if ((*itr)->listener_id == listenerId) {
                     (*itr)->active = false;
                     items.erase(itr);
+                    ++removals;
                     return;
                 }
             }
         }
+
+        /// @brief Bit (event id % 64) for every listener. Call with mtx held.
+        uint64_t mask() const
+        {
+            uint64_t result = 0;
+            for (const auto &item : items) {
+                result |= uint64_t(1) << (item->event_id % 64);
+            }
+            return result;
+        }
     };
     std::shared_ptr<EventListeners> m_evListeners = std::make_shared<EventListeners>();
-    std::optional<uint16_t> m_evClientId;
-    /// Held while this client owns its event slot; the system drops it when the process ends,
-    /// so the slot of a killed client is taken over by the next client (registerEventSlot()).
-    std::shared_ptr<psi::ProcessLease> m_evLease;
+
+    /// Shared memory, leases, signals, threads and the calls in flight (ClientIPC.cpp).
+    struct Transport;
+    std::unique_ptr<Transport> m_transport;
 
     template <uint16_t EventId, typename... Args>
     friend class IEventClientIPC;

@@ -17,6 +17,7 @@ class CallSpace final
     using Data = std::array<uint8_t, DATA_LENGTH>;
 
 public:
+    static constexpr uint16_t QUEUE_SIZE = MAX_QUEUE_SIZE;
     static constexpr uint16_t CALL_SZ = MAX_DATA_LENGTH;
 
     CallSpace()

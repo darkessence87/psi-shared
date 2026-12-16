@@ -102,3 +102,17 @@ std::shared_ptr<i_sm_manager> i_sm_managers::create<ipc::EventSpace_C_64>(const 
 }
 
 } // namespace psi
+
+#include "psi/shared/ipc_config.h"
+
+namespace psi {
+
+// ChannelSpace (the layout of this build's IPC configuration)
+
+template <>
+std::shared_ptr<i_sm_manager> i_sm_managers::create<ipc::IPCChannelSpace>(const std::string &name)
+{
+    return sm_manager_impl<ipc::IPCChannelSpace>::create(name);
+}
+
+} // namespace psi

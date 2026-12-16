@@ -68,6 +68,37 @@ inline SIZE_TYPE serializeType(uint8_t *buffer, const C &data)
     return offset;
 }
 
+/**
+ * @brief Bytes that serializeType() writes for @p arg.
+ *
+ * Not limited to SIZE_TYPE: this is what tells that a value is too big for a call, a result or
+ * an event before anything is written (serializeType() itself does not check).
+ */
+template <typename T>
+inline size_t serializedSize(const T &)
+{
+    return sizeof(T);
+}
+
+inline size_t serializedSize(const std::string &arg)
+{
+    return STRING_HEADER_SIZE + arg.size();
+}
+
+template <VectorConcept C>
+inline size_t serializedSize(const C &data)
+{
+    size_t sz = VECTOR_HEADER_SIZE;
+    if constexpr (std::is_trivially_copyable_v<typename C::value_type>) {
+        sz += data.size() * sizeof(typename C::value_type);
+    } else {
+        for (const auto &element : data) {
+            sz += serializedSize(element);
+        }
+    }
+    return sz;
+}
+
 template <typename T>
 inline SIZE_TYPE sizeOfArgs(const T &)
 {

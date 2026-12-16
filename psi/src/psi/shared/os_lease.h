@@ -12,7 +12,7 @@ namespace psi {
  * is killed. A lease tells whether the owner is still alive: the system drops it when the owning
  * process ends, however it ends.
  *
- * - Linux: an exclusive flock() on /dev/shm/<name>, released by the kernel with the descriptor.
+ * - Linux: an exclusive lock on /dev/shm/<name>, released by the kernel with the descriptor.
  * - Windows: a named mutex object, which exists while some process has a handle to it.
  */
 class ProcessLease
@@ -20,6 +20,9 @@ class ProcessLease
 public:
     /// @return the lease, or nullptr if a live process (this one included) holds it.
     static std::shared_ptr<ProcessLease> tryAcquire(const std::string &name);
+
+    /// @return true if a live process (this one included) holds the lease. Takes nothing itself.
+    static bool isHeld(const std::string &name);
 
     ~ProcessLease();
 

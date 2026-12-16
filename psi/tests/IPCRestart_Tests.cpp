@@ -355,7 +355,7 @@ TEST(DISABLED_IPCRestartHelper, event_receiver)
 
 TEST(DISABLED_IPCRestartHelper, event_client)
 {
-    TestClient client(envOr(ENV_SERVICE)); // takes an event slot
+    TestClient client(envOr(ENV_SERVICE)); // takes a channel
     signalReady();
     sleepForever();
 }
@@ -445,11 +445,11 @@ TEST(IPCRestart_Tests, both_restart_after_exit_during_traffic_in_either_order)
 
 TEST(IPCRestart_Tests, segment_with_another_layout_is_replaced)
 {
-    // A CallbackSpace left by psi <= 0.0.11 (527361 bytes, before the slot owners were added).
-    // The server used to map it with this build's size and die of SIGBUS while holding its mutex.
+    // A segment with this build's name but another size (left by a build with another layout,
+    // or by a process that died between creating and sizing it). Mapping it as it is ends in
+    // SIGBUS on the first access past its end.
     const auto service = uniqueService("Layout");
-    const std::string segment =
-        "shmap." + std::string(typeid(psi::ipc::IPCConfig::User_CallbackSpace).name()) + "_" + service;
+    const std::string segment = "shmap." + std::string(typeid(psi::ipc::IPCChannelSpace).name()) + "_" + service;
     const int fd = shm_open(segment.c_str(), O_CREAT | O_RDWR, S_IRUSR | S_IWUSR);
     ASSERT_TRUE(fd != -1);
     EXPECT_EQ(ftruncate(fd, 527361), 0);
@@ -462,17 +462,17 @@ TEST(IPCRestart_Tests, segment_with_another_layout_is_replaced)
 
     struct stat st {};
     EXPECT_EQ(stat(("/dev/shm/" + segment).c_str(), &st), 0);
-    EXPECT_EQ(static_cast<size_t>(st.st_size), sizeof(psi::ipc::IPCConfig::User_CallbackSpace));
+    EXPECT_EQ(static_cast<size_t>(st.st_size), sizeof(psi::ipc::IPCChannelSpace));
 
     server.kill9();
     removeShmObjects(service);
 }
 
-TEST(IPCRestart_Tests, event_slots_of_killed_clients_are_reused)
+TEST(IPCRestart_Tests, channels_of_killed_clients_are_reused)
 {
-    // More killed clients than there are event slots: each left its slot registered.
-    const auto service = uniqueService("EvSlots");
-    constexpr int KILLED = psi::ipc::IPCConfig::User_EventSpace::CLIENTS_SIZE + 2;
+    // More killed clients than the service has channels: each left its channel marked as used.
+    const auto service = uniqueService("Channels");
+    constexpr int KILLED = psi::ipc::IPCChannelSpace::CHANNELS_SIZE + 2;
     for (int i = 0; i < KILLED; ++i) {
         auto client = Helper::start("event_client", {std::string(ENV_SERVICE) + "=" + service});
         ASSERT_TRUE(client.waitReady());
@@ -484,7 +484,41 @@ TEST(IPCRestart_Tests, event_slots_of_killed_clients_are_reused)
     auto receiver = Helper::start("event_receiver", {std::string(ENV_SERVICE) + "=" + service});
     EXPECT_TRUE(receiver.waitExit());
     EXPECT_EQ(receiver.exitCode(), 0);
+    EXPECT_TRUE(callSucceedsWithin(service));
     server.kill9();
+    removeShmObjects(service);
+}
+
+TEST(IPCRestart_Tests, calls_go_on_when_one_of_two_servers_is_killed)
+{
+    const auto service = uniqueService("TwoServers");
+    auto first = startServer(service);
+    ASSERT_TRUE(first.waitReady());
+    auto second = startServer(service);
+    ASSERT_TRUE(second.waitReady());
+
+    for (int i = 0; i < 3; ++i) {
+        auto client = startBusyClient(service);
+        ASSERT_TRUE(client.waitReady());
+        sleepRandom(20, 200);
+
+        // The server of slot 0 dies with calls in its rings; new clients use the one that is left.
+        first.kill9();
+        client.kill9();
+        for (int k = 0; k < 3; ++k) {
+            EXPECT_TRUE(callSucceedsWithin(service));
+        }
+
+        // Its successor takes the slot over, with whatever was left there.
+        first = startServer(service);
+        ASSERT_TRUE(first.waitReady());
+        for (int k = 0; k < 3; ++k) {
+            EXPECT_TRUE(callSucceedsWithin(service));
+        }
+    }
+
+    first.kill9();
+    second.kill9();
     removeShmObjects(service);
 }
 

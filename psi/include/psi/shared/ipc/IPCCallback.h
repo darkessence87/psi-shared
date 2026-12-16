@@ -40,6 +40,15 @@ public:
         }
     }
 
+    /// @return bytes that serialize() writes for this result (it does not check the size itself).
+    static inline size_t serializedSize(uint16_t error_code, const std::string &error_msg, const Args &...args)
+    {
+        if (error_code != IPCError::None) {
+            return sizeof(uint16_t) + serializer::serializedSize(error_msg);
+        }
+        return 2 * sizeof(uint16_t) + (size_t(0) + ... + serializer::serializedSize(args));
+    }
+
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wunsafe-buffer-usage"
     static inline uint16_t serialize(uint8_t *buffer, uint16_t error_code, const std::string &error_msg, const Args &...args)

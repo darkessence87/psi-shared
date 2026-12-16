@@ -27,9 +27,10 @@ public: /// IPCEvent implementation
     }
 
 public:
-    void notify(Args... args)
+    /// @return false if the event was not sent: it is bigger than the configuration allows (logged).
+    bool notify(Args... args)
     {
-        server.notifyEvent(Interface::s_event_id, args...);
+        return server.notifyEvent(Interface::s_event_id, args...);
     }
 
 private:

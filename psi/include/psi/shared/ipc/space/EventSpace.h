@@ -10,15 +10,14 @@
 
 namespace psi::ipc {
 
-template <uint16_t MAX_CLIENTS_SIZE = 16u>
+template <uint16_t MAX_CLIENTS_SIZE = 16u, uint16_t MAX_DATA_LENGTH = 512u, uint16_t MAX_QUEUE_SIZE = 1024u>
 class EventSpace final
 {
-    static constexpr uint16_t MAX_QUEUE_SIZE = 1024u;
-    static constexpr uint16_t MAX_DATA_LENGTH = 512u;
     using EventData = std::array<EventRingBuffer<MAX_QUEUE_SIZE, MAX_DATA_LENGTH>, MAX_CLIENTS_SIZE>;
 
 public:
     static constexpr uint16_t CLIENTS_SIZE = MAX_CLIENTS_SIZE;
+    static constexpr uint16_t QUEUE_SIZE = MAX_QUEUE_SIZE;
     static constexpr uint16_t EVENT_SZ = MAX_DATA_LENGTH;
 
     struct EventView {

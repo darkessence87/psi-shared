@@ -2,7 +2,6 @@
 
 #ifdef __linux__
 #include <fcntl.h>
-#include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -11,6 +10,19 @@
 #endif
 
 namespace psi {
+
+#ifdef __linux__
+namespace {
+/// A write lock on the whole file, for the open-file-description lock commands.
+struct flock wholeFileLock()
+{
+    struct flock lock {};
+    lock.l_type = F_WRLCK;
+    lock.l_whence = SEEK_SET;
+    return lock;
+}
+} // namespace
+#endif
 
 std::shared_ptr<ProcessLease> ProcessLease::tryAcquire(const std::string &name)
 {
@@ -21,7 +33,10 @@ std::shared_ptr<ProcessLease> ProcessLease::tryAcquire(const std::string &name)
     if (fd == -1) {
         return nullptr;
     }
-    if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
+    // An open-file-description lock: it belongs to this descriptor (so a second attempt in the
+    // same process fails too) and, unlike flock(), it can be tested without taking it (isHeld()).
+    auto lock = wholeFileLock();
+    if (fcntl(fd, F_OFD_SETLK, &lock) != 0) {
         close(fd);
         return nullptr;
     }
@@ -43,6 +58,31 @@ std::shared_ptr<ProcessLease> ProcessLease::tryAcquire(const std::string &name)
 #else
     (void)name;
     return nullptr;
+#endif
+}
+
+bool ProcessLease::isHeld(const std::string &name)
+{
+#ifdef __linux__
+    const int fd = shm_open(name.c_str(), O_RDWR, 0);
+    if (fd == -1) {
+        return false;
+    }
+    auto lock = wholeFileLock();
+    const bool held = fcntl(fd, F_OFD_GETLK, &lock) == 0 && lock.l_type != F_UNLCK;
+    close(fd);
+    return held;
+#elif _WIN32
+    // Opening never creates the object, so a test cannot get in the way of tryAcquire().
+    HANDLE handle = OpenMutexA(SYNCHRONIZE, FALSE, name.c_str());
+    if (handle == nullptr) {
+        return false;
+    }
+    CloseHandle(handle);
+    return true;
+#else
+    (void)name;
+    return false;
 #endif
 }
 

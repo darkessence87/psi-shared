@@ -3,25 +3,38 @@
 #include <cstdint>
 #include <string>
 
-/// Names of the cross-process wake-up signals (psi::Signal) shared by an IPC client and server.
-namespace psi::ipc::signal_name {
+/// Names of the system-wide objects shared by the processes of an IPC service.
+namespace psi::ipc::object_name {
 
-/// Clients -> server: "a call was pushed to CallSpace".
-inline std::string call(const std::string &service)
+/// Shared memory of server slot @p slot (the name given to the shared memory manager).
+inline std::string segment(const std::string &service, uint16_t slot)
 {
-    return "psi.ipc." + service + ".call";
+    return slot == 0 ? service : service + ".s" + std::to_string(slot);
 }
 
-/// Server -> one client: "a result was written to CallbackSpace for you" (per call client id).
-inline std::string callback(const std::string &service, uint16_t clientId)
+/// Lease held by the server process of slot @p slot while it lives.
+inline std::string serverLease(const std::string &service, uint16_t slot)
 {
-    return "psi.ipc." + service + ".cb." + std::to_string(clientId);
+    return "psi.ipc." + service + ".srv." + std::to_string(slot);
 }
 
-/// Server -> one client: "an event was pushed to your EventSpace ring" (per event client slot).
-inline std::string event(const std::string &service, uint16_t eventClientId)
+/// Lease held by the client process that owns channel @p channel while it lives.
+inline std::string clientLease(const std::string &service, uint16_t channel)
 {
-    return "psi.ipc." + service + ".ev." + std::to_string(eventClientId);
+    return "psi.ipc." + service + ".cl." + std::to_string(channel);
 }
 
-} // namespace psi::ipc::signal_name
+/// Signal: clients -> the server of slot @p slot, "a call was written" (or results were read).
+inline std::string serverSignal(const std::string &service, uint16_t slot)
+{
+    return "psi.ipc." + service + ".call." + std::to_string(slot);
+}
+
+/// Signal: servers -> the client of channel @p channel, "a result or an event was written"
+/// (or a server started or stopped).
+inline std::string clientSignal(const std::string &service, uint16_t channel)
+{
+    return "psi.ipc." + service + ".wake." + std::to_string(channel);
+}
+
+} // namespace psi::ipc::object_name
