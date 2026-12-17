@@ -303,9 +303,13 @@ void IServerIPCBase::stop()
         impl.thread.join();
     }
     if (wasActive) {
+        // Before the calls on a loop are finished: no client sends this server a new call
+        // while it waits for them.
         sharedAtomic(impl.segment.space->serverAvailable).store(0);
         impl.announce();
     }
+    // In the destructor of this class this is the empty one: IServerIPC has done it already.
+    onServerThreadStopped();
 }
 
 bool IServerIPCBase::isRunning() const

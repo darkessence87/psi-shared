@@ -41,14 +41,32 @@ public:
     void run(std::chrono::microseconds pollInterval = std::chrono::milliseconds(100));
 
     /**
-     * @brief Stop the server thread and wait until it has left the handler it may be in.
+     * @brief Stop the server. **After stop() returns no handler of the server is running and none
+     * starts again**, whether the server calls its handlers itself or gives them to a loop
+     * (thread::ILoop).
      *
-     * The thread calls the handlers of the most derived class, so it must not run while that
-     * class is being destroyed: **a class with handlers calls stop() first thing in its
-     * destructor**. The destructors of IServerIPC and of this class call it too, but by then the
-     * members of the classes derived from them are already gone. Clients see the server as
-     * unavailable from here on; calls it has not read are left for the next server of its slot.
-     * Not to be called from a handler. Calling it twice is harmless.
+     * - The server thread is stopped and joined: it has left the handler it may have been in.
+     * - With a loop: the calls that the loop has not started are answered with
+     *   IPCError::TransportFailure at once, so their callers do not wait for a timeout, and do
+     *   nothing when the loop gets to them later; the calls that run on loop threads are waited
+     *   for. The loop itself is not touched: it may be shared, and it may be interrupted and
+     *   destroyed before or after the server.
+     * - Clients see the server as unavailable from here on; calls it has not read are left for
+     *   the next server of its slot.
+     *
+     * The handlers belong to the most derived class, so they must not run while that class is
+     * being destroyed: **a class with handlers calls stop() first thing in its destructor**. The
+     * destructors of IServerIPC and of this class call it too, but by then the members of the
+     * classes derived from them are already gone.
+     *
+     * What a handler started on its own (a thread, a timer, a task it posted elsewhere) is not
+     * known to the server and is not waited for; a result given by it later is still sent as long
+     * as the server object lives.
+     *
+     * Not to be called from a handler that runs on the server thread (a server without a loop):
+     * the thread would wait for itself. A handler that runs on a loop thread may call it; that one
+     * handler is then not waited for. It waits as long as a handler takes: a handler that never
+     * returns blocks it. Calling it twice is harmless. run() starts the server again.
      */
     void stop();
 
@@ -106,6 +124,12 @@ protected:
 
     /// @return true between run() and stop().
     bool isRunning() const;
+
+    /// @brief Called by stop() when the server thread is gone, before stop() returns: the place
+    ///        to finish the calls that were handed to other threads (see IServerIPC).
+    virtual void onServerThreadStopped()
+    {
+    }
 
     /// @brief Counts @p calls as served (see Stats::callsServed).
     void countCalls(uint64_t calls);

@@ -826,3 +826,163 @@ TEST(IPCClientServer_Tests, blocked_call_with_return_throws_on_disconnect)
     EXPECT_CONTAINS(what, std::string("IPC client disconnected before the result arrived"));
     EXPECT_TRUE(std::chrono::steady_clock::now() - start < std::chrono::seconds(2));
 }
+
+namespace {
+/// Its handler of CMD_2 (call_NoArgs_VoidCb) stays in until it is released.
+class GatedServer : public TestServer
+{
+public:
+    GatedServer(std::shared_ptr<psi::thread::ILoop> loop, std::atomic<int> &started, std::atomic<int> &finished, std::atomic<bool> &release)
+        : TestServer(std::move(loop))
+        , m_started(started)
+        , m_finished(finished)
+        , m_release(release)
+    {
+    }
+
+    ~GatedServer() override
+    {
+        stop(); // before the handlers lose this object
+    }
+
+    void call_NoArgs_VoidCb(VoidCb cb) override
+    {
+        ++m_started;
+        while (!m_release.load()) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        cb.success();
+        ++m_finished;
+    }
+
+private:
+    std::atomic<int> &m_started;
+    std::atomic<int> &m_finished;
+    std::atomic<bool> &m_release;
+};
+
+/// Its handler of CMD_1 (call_NoArgs_NoCb) stops the server it belongs to.
+class SelfStoppingServer : public TestServer
+{
+public:
+    SelfStoppingServer(std::shared_ptr<psi::thread::ILoop> loop, std::atomic<bool> &stopped)
+        : TestServer(std::move(loop))
+        , m_stopped(stopped)
+    {
+    }
+
+    ~SelfStoppingServer() override
+    {
+        stop();
+    }
+
+    void call_NoArgs_NoCb() override
+    {
+        stop();
+        m_stopped = true;
+    }
+
+private:
+    std::atomic<bool> &m_stopped;
+};
+} // namespace
+
+// The calls of a server with a loop run on the loop's threads. stop() used to wait for the server
+// thread only: a call queued on the loop, or running there, went on after the destructor of the
+// class with the handlers had called stop() and destroyed its members.
+TEST(IPCClientServer_Tests, server_with_a_loop_is_destroyed_with_a_handler_running_and_calls_queued)
+{
+    auto pool = std::make_shared<psi::thread::ThreadPool>(uint8_t(1));
+    pool->run();
+
+    std::atomic<int> started {0};
+    std::atomic<int> finished {0};
+    std::atomic<bool> release {false};
+    auto server = std::make_unique<GatedServer>(pool, started, finished, release);
+    server->run();
+
+    TestClient client;
+    client.connect();
+
+    constexpr int CALLS = 5;
+    std::mutex mtx;
+    int results = 0;
+    int stoppedBeforeHandled = 0;
+    for (int i = 0; i < CALLS; ++i) {
+        client.call_NoArgs_VoidCb(ITest::VoidCb([&](uint16_t error, std::string message) {
+            std::lock_guard<std::mutex> lock(mtx);
+            ++results;
+            if (error == uint16_t(psi::ipc::IPCError::TransportFailure)
+                && message.find("The server stopped before it handled the call") != std::string::npos) {
+                ++stoppedBeforeHandled;
+            }
+        }));
+    }
+
+    // One call is in its handler on the only thread of the pool, the others wait behind it.
+    ASSERT_TRUE(waitFor([&]() { return started.load() == 1 && server->stats().callsServed == CALLS; }));
+
+    std::thread releaser([&release]() {
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        release = true;
+    });
+    server.reset(); // ~GatedServer calls stop()
+    // stop() waited for the handler that was running, and none of the queued ones has started.
+    EXPECT_EQ(finished.load(), 1);
+    EXPECT_EQ(started.load(), 1);
+    releaser.join();
+
+    // The callers of the queued calls were answered, they do not wait for their timeout.
+    EXPECT_TRUE(waitFor([&]() {
+        std::lock_guard<std::mutex> lock(mtx);
+        return results == CALLS;
+    }));
+    {
+        std::lock_guard<std::mutex> lock(mtx);
+        EXPECT_EQ(stoppedBeforeHandled, CALLS - 1);
+    }
+
+    // The loop gets to the queued tasks only now, with the server gone: they do nothing.
+    pool->interrupt();
+    EXPECT_EQ(started.load(), 1);
+}
+
+TEST(IPCClientServer_Tests, stop_does_nothing_to_the_loop_and_the_server_runs_again)
+{
+    auto pool = std::make_shared<psi::thread::ThreadPool>(uint8_t(2));
+    pool->run();
+
+    TestServer server(pool);
+    server.run();
+
+    TestClient client;
+    client.connect();
+    EXPECT_EQ(client.string_callArgs(1.5L, true, "a", 1), std::string("a:1"));
+
+    server.stop();
+    EXPECT_TRUE(pool->isRunning());
+
+    server.run();
+    ASSERT_TRUE(waitFor([&client]() { return client.isServerAvailableAttribute().value(); }));
+    EXPECT_EQ(client.string_callArgs(1.5L, true, "b", 2), std::string("b:2"));
+
+    server.stop();
+    pool->interrupt();
+}
+
+TEST(IPCClientServer_Tests, handler_on_a_loop_thread_may_stop_its_server)
+{
+    auto pool = std::make_shared<psi::thread::ThreadPool>(uint8_t(2));
+    pool->run();
+
+    std::atomic<bool> stopped {false};
+    SelfStoppingServer server(pool, stopped);
+    server.run();
+
+    TestClient client;
+    client.connect();
+    client.call_NoArgs_NoCb();
+
+    EXPECT_TRUE(waitFor([&stopped]() { return stopped.load(); })); // used to be fine, must not wait for itself
+    pool->interrupt();
+}
